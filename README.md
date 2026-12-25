@@ -54,7 +54,7 @@ The `ollama` provider in your opencode config must point at the local Ollama.
 
 ## Network use
 
-- **Credit:** `ollama.com/api/balance`, with the API key in `~/.config/omarchy/ollama-usage/api.key`, every 15 minutes and when the panel opens. Answers and failures are cached under a lock in `~/.cache/omarchy/ollama-launcher/`, so bars on several monitors share one request, and a rate limit (`Retry-After`) or a rejected key is waited out. The key is never sent along a redirect.
+- **Credit:** `ollama.com/api/balance`, with the API key in `~/.config/omarchy/ollama-usage/api.key`, every 15 minutes and when the panel opens. Answers and failures are cached under a lock in `~/.cache/omarchy/ollama-launcher/`, so bars on several monitors share one request, and a rate limit (`Retry-After`) or a rejected key is waited out; a changed key file is tried at the next refresh. The key is never sent along a redirect.
 - **Descriptions:** each model family's `ollama.com/library/<name>` page, at most once a week, fetched after the model list is already showing and within a 12-second budget. A local model with no parent model is looked up under its own name, so a custom model's name is sent to ollama.com.
 
 Everything else talks to Ollama at `127.0.0.1:11434`.

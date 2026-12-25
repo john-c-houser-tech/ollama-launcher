@@ -467,7 +467,31 @@ def parse_balance(payload: dict) -> dict:
 
 
 def new_key_hint() -> str:
-  return f"Create one at ollama.com/settings/keys and save it in {display_path(KEY_FILE)}."
+  return f"\nCreate one at ollama.com/settings/keys and save it in {display_path(KEY_FILE)}."
+
+
+def key_changed_at() -> int:
+  """When the key file last changed, permissions included (0: no file), so a
+  new key is tried at once instead of waiting out the old key's failure."""
+  try:
+    return KEY_FILE.stat().st_ctime_ns
+  except OSError:
+    return 0
+
+
+def read_key() -> tuple[str, str]:
+  """The API key, or "" and what is wrong with it."""
+  try:
+    key = KEY_FILE.read_text().strip()
+  except FileNotFoundError:
+    key = ""
+  except (OSError, UnicodeDecodeError):
+    return "", f"Couldn't read the API key in {display_path(KEY_FILE)}."
+  if not key:
+    return "", f"No Ollama API key.{new_key_hint()}"
+  if not re.fullmatch(r"[!-~]+", key):  # can't be sent in a header
+    return "", f"{display_path(KEY_FILE)} must hold the API key alone, on one line."
+  return key, ""
 
 
 def retry_after(error: urllib.error.HTTPError) -> int:
@@ -491,7 +515,7 @@ def credit_view(cache: dict) -> dict:
   good = cache.get("good") if isinstance(cache.get("good"), dict) else None
   error = str(cache.get("error") or "")
   if good and error and before_reset(good):
-    return {"ok": False, "stale": False, "error": f"The credit has reset since the last reading. {error}"}
+    return {"ok": False, "stale": False, "error": f"The credit has reset since the last reading.\n{error}"}
   if good:
     return {**good, "ok": True, "stale": bool(error), "error": error}
   return {"ok": False, "stale": False, "error": error or "No reading yet."}
@@ -501,20 +525,22 @@ def credit(force: bool = False) -> dict:
   with Lock(".credit.lock"):
     cache = read_cache("credit.json")
     next_try = parse_time(cache.get("nextTryAt"))
+    good = cache.get("good") if isinstance(cache.get("good"), dict) else {}
+    key_at = key_changed_at()
     due = (force or next_try is None or next_try <= now()
-           or (next_try - now()).total_seconds() > CREDIT_MAX_BACKOFF_SEC)  # clock skew guard
+           or (next_try - now()).total_seconds() > CREDIT_MAX_BACKOFF_SEC  # clock skew guard
+           or cache.get("keyChangedAt") != key_at
+           or (before_reset(good) and not cache.get("error")))
     if not due:
       return credit_view(cache)
-    try:
-      key = KEY_FILE.read_text().strip()
-    except (OSError, UnicodeDecodeError):
-      key = ""
+    cache["keyChangedAt"] = key_at
+    key, key_problem = read_key()
     backoff = CREDIT_ERROR_BACKOFF_SEC
     # Without a working key no newer reading can arrive, so the old one is
     # dropped rather than shown until someone notices.
-    if not key:
+    if key_problem:
       cache.pop("good", None)
-      cache["error"], backoff = f"No Ollama API key. {new_key_hint()}", CREDIT_AUTH_BACKOFF_SEC
+      cache["error"], backoff = key_problem, CREDIT_AUTH_BACKOFF_SEC
     else:
       try:
         cache["good"] = {**parse_balance(fetch_json(BALANCE_URL, REMOTE_TIMEOUT, key=key)), "checkedAt": stamp()}
@@ -522,7 +548,7 @@ def credit(force: bool = False) -> dict:
       except urllib.error.HTTPError as error:
         if error.code in (401, 403):
           cache.pop("good", None)
-          cache["error"], backoff = f"ollama.com rejected the API key. {new_key_hint()}", CREDIT_AUTH_BACKOFF_SEC
+          cache["error"], backoff = f"ollama.com rejected the API key.{new_key_hint()}", CREDIT_AUTH_BACKOFF_SEC
         elif 300 <= error.code < 400:
           cache["error"] = "ollama.com redirected the balance request; not following it with the key."
         else:

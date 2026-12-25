@@ -265,12 +265,13 @@ class Credit(TempCache):
     wait = (ol.parse_time(ol.read_cache("credit.json")["nextTryAt"]) - dt.datetime.now(dt.timezone.utc)).total_seconds()
     self.assertGreater(wait, 590)
 
-  def cache_reading(self, resets, checked=dt.timedelta(0)):
-    """Cache a reading that is due again now; both times are relative to now."""
+  def cache_reading(self, resets, checked=dt.timedelta(0), due=dt.timedelta(0), error=""):
+    """Cache a reading; the times are relative to now."""
     at = dt.datetime.now(dt.timezone.utc)
     good = {**ol.parse_balance(self.BALANCE), "resetsAt": ol.stamp(at + resets) if resets is not None else "",
             "checkedAt": ol.stamp(at + checked)}
-    ol.write_cache("credit.json", {"good": good, "error": "", "nextTryAt": ol.stamp(at)})
+    ol.write_cache("credit.json", {"good": good, "error": error, "nextTryAt": ol.stamp(at + due),
+                                   "keyChangedAt": ol.key_changed_at()})
 
   def assertNoAmount(self, result):
     self.assertFalse(result["ok"])
@@ -298,13 +299,47 @@ class Credit(TempCache):
   def test_new_key_brings_the_amount_back(self):
     with mock.patch.object(ol, "fetch_json", side_effect=self.http_error(401)):
       ol.credit()
-    cache = ol.read_cache("credit.json")
-    cache["nextTryAt"] = ol.stamp()
-    ol.write_cache("credit.json", cache)
-    with mock.patch.object(ol, "fetch_json", return_value=self.BALANCE):
+    with mock.patch.object(ol, "fetch_json", side_effect=AssertionError("same key, still waiting")):
+      ol.credit()
+    time.sleep(0.05)  # past the file system's clock tick
+    ol.KEY_FILE.write_text("NEW-KEY\n")
+    with mock.patch.object(ol, "fetch_json", return_value=self.BALANCE) as fetch:
       result = ol.credit()
+    self.assertEqual(fetch.call_args.kwargs["key"], "NEW-KEY")
     self.assertEqual((result["ok"], result["stale"], result["error"]), (True, False, ""))
     self.assertEqual(result["totalLeftUsd"], 47.5)
+
+  def test_unusable_key_file_says_so(self):
+    for content in (b"KEY\nANOTHER\n", "K\u00c9Y".encode(), b"\xff\xfe"):
+      with self.subTest(content=content):
+        self.cache_reading(resets=dt.timedelta(days=5))
+        ol.KEY_FILE.write_bytes(content)
+        with mock.patch.object(ol, "fetch_json", side_effect=AssertionError("bad key, no request")):
+          result = ol.credit()
+        self.assertNoAmount(result)
+        self.assertIn("api.key", result["error"])
+        self.assertNotIn("Create one", result["error"])
+
+  def test_cache_from_an_older_version_is_read_again(self):
+    self.cache_reading(resets=dt.timedelta(days=5), due=dt.timedelta(minutes=10), error="ollama.com rejected the API key.")
+    cache = ol.read_cache("credit.json")
+    del cache["keyChangedAt"]
+    ol.write_cache("credit.json", cache)
+    with mock.patch.object(ol, "fetch_json", side_effect=self.http_error(401)):
+      self.assertNoAmount(ol.credit())
+
+  def test_fresh_reading_from_before_the_reset_is_read_again(self):
+    self.cache_reading(resets=-dt.timedelta(seconds=5), checked=-dt.timedelta(seconds=20), due=dt.timedelta(seconds=40))
+    with mock.patch.object(ol, "fetch_json", return_value=self.BALANCE) as fetch:
+      first, second = ol.credit(), ol.credit()
+    self.assertEqual(fetch.call_count, 1)
+    self.assertTrue(first["ok"] and second["ok"])
+
+  def test_reset_does_not_cut_a_rate_limit_short(self):
+    self.cache_reading(resets=-dt.timedelta(seconds=5), checked=-dt.timedelta(minutes=5), due=dt.timedelta(minutes=5),
+                       error="ollama.com answered HTTP 429.")
+    with mock.patch.object(ol, "fetch_json", side_effect=AssertionError("rate limited")):
+      self.assertNoAmount(ol.credit())
 
   def test_network_failure_keeps_the_amount_within_its_period(self):
     for resets in (dt.timedelta(days=5), None):  # None: no reset date known

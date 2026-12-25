@@ -71,7 +71,8 @@ BarWidget {
   // only within its billing period.
   function creditUnread(message) {
     var c = root.credit
-    var keep = c.ok === true && !(new Date(String(c.resetsAt || "")).getTime() <= Date.now())
+    var resets = new Date(String(c.resetsAt || "")).getTime()
+    var keep = c.ok === true && !(resets <= Date.now() && !(new Date(String(c.checkedAt || "")).getTime() >= resets))
     root.credit = keep ? Object.assign({}, c, { stale: true, error: message }) : { ok: false, stale: false, error: message }
   }
 
@@ -98,6 +99,15 @@ BarWidget {
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
   onBarChanged: injectPanel()
+  onCreditChanged: {
+    // Read again right after the reset. A later reset is left to the regular
+    // refresh, which comes first.
+    var wait = new Date(String(root.credit.resetsAt || "")).getTime() - Date.now()
+    if (root.credit.ok === true && wait > 0 && wait <= root.creditMinutes * 60 * 1000) {
+      resetTimer.interval = wait + 1000
+      resetTimer.restart()
+    } else resetTimer.stop()
+  }
   onShowCreditChanged: if (showCredit) refreshCredit()
   Component.onCompleted: refreshCredit()
 
@@ -107,6 +117,8 @@ BarWidget {
     repeat: true
     onTriggered: root.refreshCredit()
   }
+
+  Timer { id: resetTimer; onTriggered: root.refreshCredit() }
 
   Timer {
     id: creditDeadline
