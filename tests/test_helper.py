@@ -585,7 +585,7 @@ class Qml(unittest.TestCase):
       text = (HELPER.parent / name).read_text()
       with self.subTest(name=name):
         self.assertIn("import qs.Commons as Commons\n", text)
-        self.assertEqual(re.findall(r"(?<![.\w])Color\.\w+", text), [])
+        self.assertEqual(re.findall(r"(?<![.\w])Color\b.*", text), [])
 
 
 class Main(unittest.TestCase):
