@@ -316,6 +316,8 @@ Panel {
             visible: text !== ""
             text: root.creditLine()
             textFormat: Text.PlainText
+            wrapMode: Text.Wrap
+            maximumLineCount: 4
             elide: Text.ElideRight
             color: root.dimmed
             font.family: root.fontFamily

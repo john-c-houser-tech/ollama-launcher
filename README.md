@@ -2,7 +2,7 @@
 
 An Omarchy bar widget that does three things:
 
-- Shows the **Ollama Cloud credit** you have left, as the Nerd Font rocket (U+F135) followed by the amount, such as `$60`, with the allowance and reset date in the tooltip. The amount dims when the reading is stale or missing.
+- Shows the **Ollama Cloud credit** you have left, as the Nerd Font rocket (U+F135) followed by the amount, such as `$60`, with the allowance and reset date in the tooltip. If a refresh fails, the last amount stays, dimmed, until its reset date. If the key is missing or rejected, or that date has passed, a warning sign (U+F071) replaces the amount, and the tooltip and panel say why.
 - Lists your **local Ollama models**, each with the description from its ollama.com library page and the facts that matter for coding with it: size, quantization, the context it actually runs with, and tool support.
 - Opens **opencode on a model in one click** (or ↵ / Space), in `~/Projects` by default. The **Start in** line at the top of the panel (or `f`) switches to a list of the `projectDir` folder and its subfolders that you can enter, most recently worked in first (a git repo counts from its last stage or checkout; the 40 most recent are shown). A folder picked there applies until the panel closes; every opening starts at `projectDir` again.
 
@@ -54,7 +54,7 @@ The `ollama` provider in your opencode config must point at the local Ollama.
 
 ## Network use
 
-- **Credit:** `ollama.com/api/balance`, with the API key in `~/.config/omarchy/ollama-usage/api.key`, every 15 minutes and when the panel opens. Answers and failures are cached under a lock in `~/.cache/omarchy/ollama-launcher/`, so bars on several monitors share one request, and a rate limit (`Retry-After`) or a rejected key is waited out. The key is never sent along a redirect.
+- **Credit:** `ollama.com/api/balance`, with the API key in `~/.config/omarchy/ollama-usage/api.key`, every 15 minutes and when the panel opens. Answers and failures are cached under a lock in `~/.cache/omarchy/ollama-launcher/`, so bars on several monitors share one request, and a rate limit (`Retry-After`) or a rejected key is waited out; a changed key file is tried at the next refresh. The key is never sent along a redirect.
 - **Descriptions:** each model family's `ollama.com/library/<name>` page, at most once a week, fetched after the model list is already showing and within a 12-second budget. A local model with no parent model is looked up under its own name, so a custom model's name is sent to ollama.com.
 
 Everything else talks to Ollama at `127.0.0.1:11434`.
