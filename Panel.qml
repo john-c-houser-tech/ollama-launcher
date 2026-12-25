@@ -2,6 +2,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // Model list. Every string from Ollama or ollama.com is rendered as plain text.
@@ -40,7 +41,7 @@ Panel {
   readonly property var credit: hostWidget ? hostWidget.credit : ({})
   readonly property string projectDir: hostWidget ? hostWidget.projectDir : "~/Projects"
   readonly property string helper: Qt.resolvedUrl("ollama-launcher").toString().replace(/^file:\/\//, "")
-  readonly property color fg: root.bar ? root.bar.foreground : Color.foreground
+  readonly property color fg: root.bar ? root.bar.foreground : Commons.Color.foreground
   readonly property color dimmed: Qt.darker(fg, 1.4)
   readonly property string fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
 
@@ -331,7 +332,7 @@ Panel {
           width: parent.width - Style.space(16)
           height: startRow.implicitHeight + Style.space(12)
           radius: Style.cornerRadius
-          color: (startArea.containsMouse || root.picking) ? Style.hoverFillFor(root.fg, Color.accent) : "transparent"
+          color: (startArea.containsMouse || root.picking) ? Style.hoverFillFor(root.fg, Commons.Color.accent) : "transparent"
           border.width: 1
           border.color: Qt.darker(root.fg, 1.9)
 
@@ -410,7 +411,7 @@ Panel {
             width: folderList.width
             height: folderName.implicitHeight + Style.space(14)
             radius: Style.cornerRadius
-            color: (current || folderArea.containsMouse) ? Style.hoverFillFor(root.fg, Color.accent) : "transparent"
+            color: (current || folderArea.containsMouse) ? Style.hoverFillFor(root.fg, Commons.Color.accent) : "transparent"
 
             Text {
               id: folderName
@@ -435,7 +436,7 @@ Panel {
               anchors.verticalCenter: parent.verticalCenter
               text: folderRow.inUse ? "✓" : (folderRow.modelData.base === true ? "default" : "")
               textFormat: Text.PlainText
-              color: folderRow.inUse ? Color.accent : root.dimmed
+              color: folderRow.inUse ? Commons.Color.accent : root.dimmed
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption
             }
@@ -495,7 +496,7 @@ Panel {
             width: modelList.width
             height: rowContent.implicitHeight + Style.space(16)
             radius: Style.cornerRadius
-            color: (current || rowArea.containsMouse) ? Style.hoverFillFor(root.fg, Color.accent) : "transparent"
+            color: (current || rowArea.containsMouse) ? Style.hoverFillFor(root.fg, Commons.Color.accent) : "transparent"
 
             Column {
               id: rowContent
@@ -524,7 +525,7 @@ Panel {
                   visible: row.modelData.loaded === true
                   text: "in memory"
                   textFormat: Text.PlainText
-                  color: Color.accent
+                  color: Commons.Color.accent
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.caption
                 }
@@ -559,7 +560,7 @@ Panel {
                 text: "⚠ " + row.warning
                 textFormat: Text.PlainText
                 wrapMode: Text.WordWrap
-                color: root.bar ? root.bar.urgent : Color.urgent
+                color: root.bar ? root.bar.urgent : Commons.Color.urgent
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
               }
@@ -606,7 +607,7 @@ Panel {
           text: root.launchError
           textFormat: Text.PlainText
           wrapMode: Text.WordWrap
-          color: root.bar ? root.bar.urgent : Color.urgent
+          color: root.bar ? root.bar.urgent : Commons.Color.urgent
           font.family: root.fontFamily
           font.pixelSize: Style.font.bodySmall
         }
