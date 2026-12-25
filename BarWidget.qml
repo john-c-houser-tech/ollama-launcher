@@ -43,12 +43,16 @@ BarWidget {
 
   function barLabel() {
     var glyph = ""
+    if (root.creditFailed) return root.vertical ? "\uf071" : glyph + " \uf071"
     if (root.vertical || !root.showCredit || root.credit.ok !== true) return glyph
     return glyph + " " + root.money(root.credit.totalLeftUsd, 0)
   }
 
-  // Dimmed when the reading is stale or missing, so an old number never
-  // passes for a current one.
+  // No amount to show, and a reason why: the bar shows a warning sign instead.
+  readonly property bool creditFailed: root.showCredit && root.credit.ok !== true && !!root.credit.error
+
+  // Dimmed when the reading is stale or still being fetched, so an old number
+  // never passes for a current one.
   readonly property bool creditCurrent: root.credit.ok === true && root.credit.stale !== true
 
   function tooltip() {
@@ -61,6 +65,15 @@ BarWidget {
     if (day) line += " · resets " + day
     if (c.stale) line += "\nStale: last good reading " + root.resetDay(c.checkedAt) + ". " + c.error
     return line + "\nClick for local models"
+  }
+
+  // The helper gave no usable answer. Keep the last amount, marked stale, but
+  // only within its billing period.
+  function creditUnread(message) {
+    var c = root.credit
+    var resets = new Date(String(c.resetsAt || "")).getTime()
+    var keep = c.ok === true && !(resets <= Date.now() && !(new Date(String(c.checkedAt || "")).getTime() >= resets))
+    root.credit = keep ? Object.assign({}, c, { stale: true, error: message }) : { ok: false, stale: false, error: message }
   }
 
   function refreshCredit() {
@@ -86,6 +99,15 @@ BarWidget {
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
   onBarChanged: injectPanel()
+  onCreditChanged: {
+    // Read again right after the reset. A later reset is left to the regular
+    // refresh, which comes first.
+    var wait = new Date(String(root.credit.resetsAt || "")).getTime() - Date.now()
+    if (root.credit.ok === true && wait > 0 && wait <= root.creditMinutes * 60 * 1000) {
+      resetTimer.interval = wait + 1000
+      resetTimer.restart()
+    } else resetTimer.stop()
+  }
   onShowCreditChanged: if (showCredit) refreshCredit()
   Component.onCompleted: refreshCredit()
 
@@ -96,13 +118,15 @@ BarWidget {
     onTriggered: root.refreshCredit()
   }
 
+  Timer { id: resetTimer; onTriggered: root.refreshCredit() }
+
   Timer {
     id: creditDeadline
     interval: 30000
     onTriggered: if (creditProc.running) {
       creditProc.killed = true
       creditProc.running = false
-      root.credit = Object.assign({}, root.credit, { stale: root.credit.ok === true, error: "ollama.com took too long to answer." })
+      root.creditUnread("ollama.com took too long to answer.")
     }
   }
 
@@ -115,14 +139,14 @@ BarWidget {
       onStreamFinished: {
         if (creditProc.killed) return
         if (text.length > 65536) {
-          root.credit = Object.assign({}, root.credit, { stale: root.credit.ok === true, error: "The helper's answer was too large." })
+          root.creditUnread("The helper's answer was too large.")
           return
         }
         try {
           var parsed = JSON.parse(text)
           if (parsed && typeof parsed === "object") root.credit = parsed
         } catch (e) {
-          root.credit = Object.assign({}, root.credit, { stale: root.credit.ok === true, error: "Couldn't read the helper's answer." })
+          root.creditUnread("Couldn't read the helper's answer.")
         }
       }
     }
@@ -145,7 +169,7 @@ BarWidget {
     horizontalMargin: root.vertical ? Style.space(2) : Style.space(4)
     foreground: {
       var fg = root.bar ? root.bar.barForeground : Color.foreground
-      return root.showCredit && !root.creditCurrent ? Qt.darker(fg, 1.6) : fg
+      return root.showCredit && !root.creditCurrent && !root.creditFailed ? Qt.darker(fg, 1.6) : fg
     }
     tooltipText: root.tooltip()
     onPressed: function(mouseButton) { if (mouseButton === Qt.LeftButton) root.togglePanel() }
