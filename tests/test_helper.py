@@ -7,6 +7,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import tempfile
 import threading
@@ -574,6 +575,17 @@ class Manifest(unittest.TestCase):
     self.assertTrue((HELPER.parent / entry).is_file())
     keys = {item["key"] for item in manifest["barWidget"]["schema"]}
     self.assertEqual(keys, set(manifest["barWidget"]["defaults"]))
+
+
+class Qml(unittest.TestCase):
+  def test_theme_colors_are_qualified(self):
+    # Qt 6.12 added a Color type to QtQuick that hides the shell's, so a bare
+    # Color.accent is undefined there.
+    for name in ("BarWidget.qml", "Panel.qml"):
+      text = (HELPER.parent / name).read_text()
+      with self.subTest(name=name):
+        self.assertIn("import qs.Commons as Commons\n", text)
+        self.assertEqual(re.findall(r"(?<![.\w])Color\b.*", text), [])
 
 
 class Main(unittest.TestCase):
