@@ -2,6 +2,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // Bar face: rocket glyph plus Ollama Cloud credit left. Click opens the model
@@ -168,7 +169,7 @@ BarWidget {
     fontSize: Style.font.body
     horizontalMargin: root.vertical ? Style.space(2) : Style.space(4)
     foreground: {
-      var fg = root.bar ? root.bar.barForeground : Color.foreground
+      var fg = root.bar ? root.bar.barForeground : Commons.Color.foreground
       return root.showCredit && !root.creditCurrent && !root.creditFailed ? Qt.darker(fg, 1.6) : fg
     }
     tooltipText: root.tooltip()
