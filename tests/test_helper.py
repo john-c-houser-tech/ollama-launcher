@@ -256,11 +256,7 @@ class Credit(TempCache):
     self.assertFalse(second["stale"])
 
   def test_rate_limit_is_waited_out_and_marks_old_reading_stale(self):
-    with mock.patch.object(ol, "fetch_json", return_value=self.BALANCE):
-      ol.credit()
-    cache = ol.read_cache("credit.json")
-    cache["nextTryAt"] = ol.stamp()  # due now
-    ol.write_cache("credit.json", cache)
+    self.cache_reading(resets=dt.timedelta(days=5))
     with mock.patch.object(ol, "fetch_json", side_effect=self.http_error(429, retry=600)) as fetch:
       first, second = ol.credit(), ol.credit()
     self.assertEqual(fetch.call_count, 1)
@@ -269,16 +265,69 @@ class Credit(TempCache):
     wait = (ol.parse_time(ol.read_cache("credit.json")["nextTryAt"]) - dt.datetime.now(dt.timezone.utc)).total_seconds()
     self.assertGreater(wait, 590)
 
-  def test_rejected_key(self):
-    with mock.patch.object(ol, "fetch_json", side_effect=self.http_error(401)):
-      result = ol.credit()
-    self.assertFalse(result["ok"])
-    self.assertIn("rejected", result["error"])
+  def cache_reading(self, resets, checked=dt.timedelta(0)):
+    """Cache a reading that is due again now; both times are relative to now."""
+    at = dt.datetime.now(dt.timezone.utc)
+    good = {**ol.parse_balance(self.BALANCE), "resetsAt": ol.stamp(at + resets) if resets is not None else "",
+            "checkedAt": ol.stamp(at + checked)}
+    ol.write_cache("credit.json", {"good": good, "error": "", "nextTryAt": ol.stamp(at)})
 
-  def test_missing_key(self):
+  def assertNoAmount(self, result):
+    self.assertFalse(result["ok"])
+    self.assertFalse([key for key in result if key.endswith("Usd")])
+
+  def test_rejected_key_drops_the_old_reading(self):
+    for code in (401, 403):
+      with self.subTest(code=code):
+        self.cache_reading(resets=dt.timedelta(days=5))
+        with mock.patch.object(ol, "fetch_json", side_effect=self.http_error(code)):
+          result = ol.credit()
+        self.assertNoAmount(result)
+        self.assertIn("rejected the API key", result["error"])
+        self.assertIn("api.key", result["error"])
+        self.assertNoAmount(ol.credit())  # the cached answer too
+
+  def test_missing_key_drops_the_old_reading(self):
+    self.cache_reading(resets=dt.timedelta(days=5))
     ol.KEY_FILE.write_text("")
     with mock.patch.object(ol, "fetch_json", side_effect=AssertionError("no key, no request")):
-      self.assertIn("No Ollama API key", ol.credit()["error"])
+      result = ol.credit()
+    self.assertNoAmount(result)
+    self.assertIn("No Ollama API key", result["error"])
+
+  def test_new_key_brings_the_amount_back(self):
+    with mock.patch.object(ol, "fetch_json", side_effect=self.http_error(401)):
+      ol.credit()
+    cache = ol.read_cache("credit.json")
+    cache["nextTryAt"] = ol.stamp()
+    ol.write_cache("credit.json", cache)
+    with mock.patch.object(ol, "fetch_json", return_value=self.BALANCE):
+      result = ol.credit()
+    self.assertEqual((result["ok"], result["stale"], result["error"]), (True, False, ""))
+    self.assertEqual(result["totalLeftUsd"], 47.5)
+
+  def test_network_failure_keeps_the_amount_within_its_period(self):
+    for resets in (dt.timedelta(days=5), None):  # None: no reset date known
+      with self.subTest(resets=resets):
+        self.cache_reading(resets=resets)
+        with mock.patch.object(ol, "fetch_json", side_effect=urllib.error.URLError("offline")):
+          result = ol.credit()
+        self.assertTrue(result["ok"] and result["stale"])
+        self.assertEqual(result["totalLeftUsd"], 47.5)
+
+  def test_network_failure_after_the_reset_hides_the_amount(self):
+    self.cache_reading(resets=-dt.timedelta(hours=1), checked=-dt.timedelta(days=1))
+    with mock.patch.object(ol, "fetch_json", side_effect=urllib.error.URLError("offline")):
+      result = ol.credit()
+    self.assertNoAmount(result)
+    self.assertIn("has reset since", result["error"])
+    self.assertIn("Couldn't read the balance", result["error"])
+
+  def test_reading_taken_after_a_late_reset_date_is_kept(self):
+    # ollama.com can be slow to move the period on; the reading is still current.
+    self.cache_reading(resets=-dt.timedelta(hours=1), checked=-dt.timedelta(minutes=5))
+    with mock.patch.object(ol, "fetch_json", side_effect=urllib.error.URLError("offline")):
+      self.assertTrue(ol.credit()["ok"])
 
   def test_redirect_is_not_followed_with_the_key(self):
     hits = []
