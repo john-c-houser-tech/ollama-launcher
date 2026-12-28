@@ -32,8 +32,8 @@ Network use, all over HTTPS with timeouts and size limits:
     model family. A local model with no parent model is looked up under its
     own name.
   - ollama.com/library, the list of every model there, and the same per-model
-    pages for their versions: only when asked for in the add view, and at most
-    once a day each.
+    pages for their versions: only when asked for in the add view. Each answer
+    is kept for a day.
 Everything else talks to the local Ollama at 127.0.0.1:11434, which does the
 downloading for `pull` itself.
 """
@@ -194,7 +194,7 @@ def read_cache(name: str) -> dict:
     return {}
 
 
-def write_cache(name: str, value: dict) -> None:
+def write_cache(name: str, value: dict) -> bool:
   tmp = None
   try:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -203,8 +203,9 @@ def write_cache(name: str, value: dict) -> None:
       json.dump(value, handle)
     os.replace(tmp, CACHE_DIR / name)
     tmp = None
+    return True
   except (OSError, ValueError, TypeError):
-    pass  # a cache that can't be written just means fetching again
+    return False  # a cache that can't be written just means fetching again
   finally:
     if tmp:
       try:
@@ -321,7 +322,9 @@ def weights_blob(modelfile) -> str:
 def library_name(name: str, parent: str) -> str:
   """The ollama.com library page a model belongs to: the family before the
   tag, using the parent for a locally derived copy."""
-  base = (parent or name).split(":", 1)[0].lower()
+  own, base = (text.split(":", 1)[0].lower() for text in (name, parent or name))
+  if base.endswith("/" + own):
+    base = own  # gpt-oss names its publisher's working copy, dhiltgen/gpt-oss, as its parent
   if base.startswith("library/"):
     base = base[len("library/"):]
   return base if LIBRARY_NAME.match(base) else ""
@@ -743,7 +746,10 @@ def model_from_text(text: str) -> str:
   as copied from a model's page; "" if it is none of these."""
   words = text.split()
   if words[:1] == ["ollama"] and words[1:2] in (["run"], ["pull"]):
-    words = [word for word in words[2:] if not word.startswith("-")][:1]
+    flag_first = words[2:3] != [] and words[2].startswith("-")
+    words = [word for word in words[2:] if not word.startswith("-")]
+    # After the name comes a prompt; after a flag it could be the flag's value.
+    words = words if flag_first else words[:1]
   if len(words) != 1:
     return ""
   name = re.sub(r"^https?://", "", words[0])
@@ -773,7 +779,7 @@ def parse_catalog(page: str) -> list[dict]:
     models.append({
       "name": name,
       "description": clean_text(text.group(1), MAX_DESCRIPTION) if text else "",
-      "facts": " · ".join([*sizes[:10], ", ".join(shown)]),
+      "facts": " · ".join([*sizes[:10], *shown]),
       "age": clean_text(age.group(1), 40) if age else "",
       "tools": "tools" in abilities,
     })
@@ -886,6 +892,14 @@ def pull_lock(wait: float = 0.0):
       time.sleep(0.05)
 
 
+def forget_pull() -> None:
+  # Deleted, not emptied: that works on a full disk too.
+  try:
+    (CACHE_DIR / "pull.json").unlink(missing_ok=True)
+  except OSError:
+    pass
+
+
 def pull_view(state: dict) -> dict:
   """The download as the panel shows it."""
   model = str(state.get("model") or "")
@@ -927,7 +941,8 @@ def pull(text: str) -> dict:
     return {"ok": False, "error": f"Already downloading {current or 'a model'}. One at a time."}
   with lock:
     state = {"model": model, "state": "running"}
-    write_cache("pull.json", state)
+    if not write_cache("pull.json", state):
+      return {"ok": False, "error": f"Couldn't write to {display_path(CACHE_DIR)}. Is the disk full?"}
     try:
       # The worker inherits the lock, which is released when it ends, however
       # it ends. Its own session keeps it going when the shell restarts.
@@ -935,7 +950,7 @@ def pull(text: str) -> dict:
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                        start_new_session=True, pass_fds=(lock.fileno(),))
     except OSError as error:
-      write_cache("pull.json", {})
+      forget_pull()
       return {"ok": False, "error": f"Couldn't start the download: {error.strerror or error}"}
   return {"ok": True, "error": "", "pull": pull_view(state)}
 
@@ -1008,14 +1023,17 @@ def pull_worker(model: str) -> dict:
     error = download(model)
   except Exception as problem:
     error = f"Helper error: {type(problem).__name__}"
-  write_cache("pull.json", {"model": model, "state": "failed" if error else "done", "error": error})
+  if not write_cache("pull.json", {"model": model, "state": "failed" if error else "done", "error": error}):
+    forget_pull()  # or it would say "running"; the notification still says why
   # A large model takes long enough that the panel is closed by now.
   title = f"{model} didn't download" if error else f"{model} is ready"
+  # A notification body can hold markup, and the error isn't ours.
+  body = re.sub(r"[<>&]", "", clean_text(error, 240)) if error else "It's in the Ollama Launcher list."
   try:
-    subprocess.run(["omarchy-notification-send", "--app-name", "Ollama Launcher", title,
-                    "Open the Ollama Launcher panel to see why." if error else "It's in the Ollama Launcher list."],
-                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
-  except (OSError, subprocess.TimeoutExpired):
+    # Not waited for: the lock is held until this process ends.
+    subprocess.Popen(["omarchy-notification-send", "--app-name", "Ollama Launcher", title, body],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+  except OSError:
     pass
   return {"ok": not error, "error": error}
 
@@ -1036,7 +1054,7 @@ def pull_cancel() -> dict:
     if time.monotonic() >= deadline:
       return {"ok": False, "error": "The download didn't stop. Try again."}
   with lock:
-    write_cache("pull.json", {})
+    forget_pull()
   return {"ok": True, "error": "", "pull": pull_view({})}
 
 
@@ -1072,7 +1090,8 @@ def run(argv: list[str]) -> tuple[dict, int]:
   if command == "catalog":
     return catalog(), 0
   if command == "versions" and len(argv) == 3:
-    return versions(argv[2]), 0
+    # Named, so the panel can tell it from the answer for another model.
+    return {**versions(argv[2]), "family": argv[2]}, 0
   if command == "pull-status":
     return pull_status(), 0
   if command in ("pull", "pull-worker", "pull-cancel", "remove"):

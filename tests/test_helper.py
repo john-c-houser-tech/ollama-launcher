@@ -66,6 +66,8 @@ class Text(unittest.TestCase):
     self.assertEqual(ol.library_name("qwen2.5:7b", ""), "qwen2.5")
     self.assertEqual(ol.library_name("someone/coder:latest", ""), "someone/coder")
     self.assertEqual(ol.library_name("../../etc:x", ""), "")
+    self.assertEqual(ol.library_name("gpt-oss:20b", "dhiltgen/gpt-oss:20b-q4"), "gpt-oss")
+    self.assertEqual(ol.library_name("mine:latest", "someone/coder:7b"), "someone/coder")
 
   def test_human_bytes_rejects_junk(self):
     self.assertEqual(ol.human_bytes(4683086978), "4.7 GB")
@@ -482,6 +484,11 @@ class Catalog(TempCache):
     self.assertEqual(models[1]["facts"], "27b · tools")
     self.assertEqual(models[2]["facts"], "7b · no tools")
 
+  def test_each_fact_stands_alone(self):
+    # The panel colors them one by one, split at " · ".
+    row = library_row("a", ["vision", "tools", "thinking", "8b"])
+    self.assertEqual(ol.parse_catalog(row)[0]["facts"], "8b · vision · tools · thinking")
+
   def test_text_from_the_page_is_plain(self):
     row = library_row("a", ["tools"], "x" + BIDI_OVERRIDE + "&lt;img src=y&gt;" + "z" * 500)
     text = ol.parse_catalog(row)[0]["description"]
@@ -569,7 +576,7 @@ class AddAndRemove(TempCache):
 
   def work(self, model="m:1"):
     """Run the worker here, with its notification and signal handler stubbed."""
-    with mock.patch.object(ol.subprocess, "run") as notify, mock.patch.object(ol.signal, "signal"):
+    with mock.patch.object(ol.subprocess, "Popen") as notify, mock.patch.object(ol.signal, "signal"):
       return ol.pull_worker(model), notify
 
   def test_what_people_paste(self):
@@ -579,6 +586,9 @@ class AddAndRemove(TempCache):
       "ollama run qwen3:8b": "qwen3:8b",
       "ollama pull qwen3": "qwen3",
       "ollama run --verbose qwen3:8b": "qwen3:8b",
+      "ollama run --keepalive=5m qwen3:8b": "qwen3:8b",
+      "ollama run qwen3:8b --keepalive 5m": "qwen3:8b",
+      "ollama run qwen3:8b why is the sky blue": "qwen3:8b",
       "https://ollama.com/library/qwen3:8b": "qwen3:8b",
       "https://ollama.com/library/qwen3/tags": "qwen3",
       "https://www.ollama.com/library/qwen3?ref=x#top": "qwen3",
@@ -586,7 +596,7 @@ class AddAndRemove(TempCache):
       "hf.co/user/Model-GGUF:Q4_K_M": "hf.co/user/Model-GGUF:Q4_K_M",
     }.items():
       self.assertEqual(ol.model_from_text(text), model, text)
-    for text in ("", "qwen3 8b", "ollama run", "-x", "$(id)", "a;b", "https://ollama.com/", "rm -rf /"):
+    for text in ("", "qwen3 8b", "ollama run", "ollama run --keepalive 5m qwen3:8b", "-x", "$(id)", "a;b", "https://ollama.com/", "rm -rf /"):
       self.assertEqual(ol.model_from_text(text), "", text)
 
   def test_bad_and_cloud_names_start_nothing(self):
@@ -616,6 +626,19 @@ class AddAndRemove(TempCache):
     with mock.patch.object(ol.subprocess, "Popen", side_effect=OSError(11, "Try later")):
       self.assertIn("Couldn't start", ol.pull("m:1")["error"])
     self.assertEqual(ol.pull_status()["pull"]["state"], "none")
+
+  def test_unwritable_cache_starts_nothing(self):
+    with mock.patch.object(ol, "write_cache", return_value=False), mock.patch.object(ol.subprocess, "Popen") as popen:
+      self.assertIn("Is the disk full?", ol.pull("m:1")["error"])
+    popen.assert_not_called()
+
+  def test_full_disk_is_named_in_the_notification(self):
+    ol.write_cache("pull.json", {"model": "m:1", "state": "running"})
+    with mock.patch.object(ol, "pull_events", return_value=[{"error": "write <b>x</b>: no space left on device"}]), \
+         mock.patch.object(ol, "write_cache", return_value=False):
+      _, notify = self.work()
+    self.assertEqual(notify.call_args.args[0][-1], "write bx/b: no space left on device")
+    self.assertEqual(ol.pull_status()["pull"]["state"], "none")  # not a download that "stopped"
 
   def test_progress_adds_up_the_layers(self):
     seen = self.serve([{"status": "pulling manifest"},

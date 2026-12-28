@@ -67,12 +67,124 @@ Panel {
   readonly property color dimmed: Qt.darker(fg, 1.4)
   readonly property string fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
 
+  // The theme's named palette. The shell passes on only a few of its hues, so
+  // the rest are read from the theme file each time the panel opens.
+  property var themeHues: ({})
+  FileView {
+    id: paletteFile
+    path: Commons.Color.currentThemePath + "/colors.toml"
+    printErrors: false
+    onLoaded: {
+      var found = {}
+      var line = /^(\w+)\s*=\s*"(#[0-9a-fA-F]{6})"/gm
+      for (var m; (m = line.exec(text()));) found[m[1]] = m[2]
+      root.themeHues = found
+    }
+  }
+
+  // A palette hue, moved toward the text shade until small text is readable.
+  function hue(name) {
+    var c = Qt.color(root.themeHues[name] || String(Commons.Color.accent))
+    var paper = Util.luminance(Commons.Color.popups.background)
+    for (var i = 0; i < 5; i++) {
+      var ink = Util.luminance(c)
+      if ((Math.max(ink, paper) + 0.05) / (Math.min(ink, paper) + 0.05) >= 4.5) break
+      c = Util.mix(c, root.fg, 0.25)
+    }
+    return c
+  }
+
+  // What each fact is told apart by.
+  readonly property var abilityHues: ({ "tools": "green", "thinking": "magenta", "vision": "blue", "audio": "yellow" })
+  function factHue(fact) {
+    if (root.abilityHues[fact]) return root.hue(root.abilityHues[fact])
+    if (fact.indexOf("no tools") === 0) return root.dimmed
+    if (/context/.test(fact)) return root.hue("cyan")
+    if (/\d [KMGT]?B\b/.test(fact)) return root.hue("yellow")
+    if (/^e?\d[\dx.]*[bm]$/i.test(fact)) return root.hue("blue")
+    return root.dimmed
+  }
+
+  // A " · " separated line of facts, each in its own shade; abilities as tags.
+  component Facts: Flow {
+    id: facts
+    property var owner: null
+    property string line: ""
+    spacing: Style.space(6)
+
+    Repeater {
+      model: facts.line === "" ? [] : facts.line.split(" · ")
+
+      Rectangle {
+        required property string modelData
+        readonly property bool tag: !!facts.owner.abilityHues[modelData]
+        readonly property var shade: facts.owner.factHue(modelData)
+        width: Math.min(facts.width, factText.implicitWidth + (tag ? Style.space(10) : Style.space(2)))
+        height: factText.implicitHeight + Style.space(4)
+        radius: Style.space(3)
+        color: tag ? Util.alpha(shade, 0.16) : "transparent"
+
+        Text {
+          id: factText
+          anchors.centerIn: parent
+          width: Math.min(implicitWidth, facts.width)
+          text: parent.modelData
+          textFormat: Text.PlainText
+          elide: Text.ElideRight
+          color: parent.shade
+          font.family: facts.owner.fontFamily
+          font.pixelSize: Style.font.caption
+        }
+      }
+    }
+  }
+
+  // Marks the row the keys act on.
+  component RowMark: Rectangle {
+    anchors.left: parent.left
+    anchors.verticalCenter: parent.verticalCenter
+    width: Style.space(3)
+    height: parent.height - Style.space(10)
+    radius: width / 2
+    color: Commons.Color.accent
+  }
+
+  // Held or double-tapped, Enter must not run through one view into the next,
+  // from a search to a download or from a removal to opencode. What it is
+  // asked to do right after a view changes is ignored, and a key that repeats
+  // keeps extending the wait until it is let go. Clicks likewise.
+  Timer { id: settling; interval: 450 }
+  function settled() {
+    if (!settling.running) return true
+    settling.restart()
+    return false
+  }
+
+  // Whether the pointer itself moved. A list that appears or scrolls under a
+  // resting pointer also sends a position, which must not move the highlight.
+  property bool pointerKnown: false
+  function viewChanged() {
+    settling.restart()
+    root.pointerKnown = false
+  }
+  function pointerMoved(area, mouse) {
+    var g = area.mapToGlobal(mouse.x, mouse.y)
+    var moved = root.pointerKnown && root.hoverArmed && (g.x !== root.lastMouseX || g.y !== root.lastMouseY)
+    root.lastMouseX = g.x
+    root.lastMouseY = g.y
+    root.pointerKnown = true
+    return moved
+  }
+
+  readonly property color rowFill: Util.alpha(Commons.Color.accent, 0.13)
+
   onSelectedIndexChanged: if (typeof modelList !== "undefined" && modelList.count > 0)
     modelList.positionViewAtIndex(root.selectedIndex, ListView.Contain)
 
   function open() {
     root.controller.show()
     root.hoverArmed = false
+    root.pointerKnown = false
     hoverArm.restart()
     root.launchError = ""
     root.descriptionsTried = false
@@ -84,6 +196,7 @@ Panel {
     root.folders = []
     root.folderError = ""
     root.moreFolders = 0
+    paletteFile.reload()
     refresh()
     checkPull()
     if (hostWidget) hostWidget.refreshCredit()
@@ -134,6 +247,7 @@ Panel {
     root.addError = ""
     root.adding = true
     root.family = ""
+    root.pointerKnown = false
     addField.text = ""
     Qt.callLater(addField.forceActiveFocus)
     if (root.canBrowse && !catalogProc.running) {
@@ -146,6 +260,7 @@ Panel {
   function stopAdding() {
     root.adding = false
     root.family = ""
+    viewChanged()
     keyCatcher.forceActiveFocus()
   }
 
@@ -165,6 +280,9 @@ Panel {
   }
 
   function submitAdd() {
+    if (!settled()) return
+    // Until the list is here, a bare word can't be told from a search.
+    if (root.canBrowse && !root.exactName && root.catalog.length === 0 && catalogProc.running) return
     if (root.matches.length > 0) showVersions(root.matches[root.catalogIndex])
     else if (addField.text.trim() !== "") root.edit(["pull", addField.text])
   }
@@ -175,9 +293,18 @@ Panel {
     root.versions = []
     root.versionIndex = 0
     root.family = String(model.name)
+    viewChanged()
     keyCatcher.forceActiveFocus()
-    // Stopping an earlier lookup first; its answer is for another model.
-    versionsProc.running = false
+    lookUpVersions()
+  }
+
+  function lookUpVersions() {
+    if (root.family === "") return
+    if (versionsProc.running) {
+      // Stop a lookup for another model; its exit starts this one.
+      if (versionsProc.family !== root.family) versionsProc.running = false
+      return
+    }
     versionsProc.family = root.family
     versionsProc.command = ["python3", "-I", "-B", root.helper, "versions", root.family]
     versionsProc.running = true
@@ -186,6 +313,7 @@ Panel {
   function backToCatalog() {
     root.family = ""
     root.addError = ""
+    root.pointerKnown = false
     addField.forceActiveFocus()
   }
 
@@ -197,6 +325,11 @@ Panel {
     if (!model || editProc.running) return
     root.launchError = ""
     root.removing = String(model.name)
+  }
+
+  function keepModel() {
+    root.removing = ""
+    viewChanged()
   }
 
   // One change at a time: download, stop a download, or remove.
@@ -211,6 +344,7 @@ Panel {
   }
 
   function editDone(result) {
+    viewChanged()
     var error = result.ok === true ? "" : String(result.error || "That didn't work.").slice(0, 300)
     if (editProc.action === "remove") {
       root.removing = ""
@@ -252,6 +386,7 @@ Panel {
     root.startName = folder.base === true ? "" : String(folder.name)
     root.launchError = ""
     root.picking = false
+    viewChanged()
   }
 
   function chooseSelectedFolder() {
@@ -342,13 +477,18 @@ Panel {
   Process {
     id: versionsProc
     property string family: ""
-    onRunningChanged: if (running) catalogDeadline.restart()
+    onRunningChanged: {
+      if (running) catalogDeadline.restart()
+      else if (family !== root.family) Qt.callLater(root.lookUpVersions)
+    }
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
         if (root.family === "" || versionsProc.family !== root.family) return
+        root.viewChanged()
         try {
           var parsed = JSON.parse(text)
+          if (parsed.family !== root.family) return
           root.versions = Array.isArray(parsed.versions) ? parsed.versions.slice(0, 100) : []
           root.addError = parsed.ok === true ? "" : String(parsed.error || "")
         } catch (e) {
@@ -518,6 +658,7 @@ Panel {
       // Return emits both returnRequested and activateRequested; Space only
       // the latter. One handler, so Return can't act twice.
       onActivateRequested: {
+        if (!root.settled()) return
         if (root.adding) root.pullSelected()
         else if (root.removing !== "") root.edit(["remove", root.removing])
         else if (root.picking) root.chooseSelectedFolder()
@@ -553,7 +694,7 @@ Panel {
               anchors.verticalCenter: parent.verticalCenter
               text: root.adding ? (root.family !== "" ? "Add " + root.family : "Add a model") : (root.picking ? "Start opencode in" : "Local models")
               textFormat: Text.PlainText
-              color: root.fg
+              color: Commons.Color.accent
               font.family: root.fontFamily
               font.pixelSize: Style.font.title
               font.bold: true
@@ -566,7 +707,7 @@ Panel {
               visible: !root.adding && !root.picking
               text: "+ Add"
               bordered: true
-              foreground: root.fg
+              foreground: Commons.Color.accent
               fontFamily: root.fontFamily
               fontSize: Style.font.caption
               onClicked: root.startAdding()
@@ -581,7 +722,8 @@ Panel {
             wrapMode: Text.Wrap
             maximumLineCount: 4
             elide: Text.ElideRight
-            color: root.dimmed
+            color: root.credit.ok !== true ? (root.credit.error ? root.hue("red") : root.dimmed)
+              : (root.credit.stale === true ? root.hue("yellow") : root.hue("cyan"))
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
           }
@@ -621,7 +763,7 @@ Panel {
               text: root.startLabel
               textFormat: Text.PlainText
               elide: Text.ElideMiddle
-              color: root.fg
+              color: root.hue("blue")
               font.family: root.fontFamily
               font.pixelSize: Style.font.bodySmall
               font.bold: true
@@ -728,7 +870,9 @@ Panel {
             width: catalogList.width
             height: catalogText.implicitHeight + Style.space(14)
             radius: Style.cornerRadius
-            color: current ? Style.hoverFillFor(root.fg, Commons.Color.accent) : "transparent"
+            color: current ? root.rowFill : "transparent"
+
+            RowMark { visible: catalogRow.current }
 
             Column {
               id: catalogText
@@ -751,7 +895,7 @@ Panel {
                   text: String(catalogRow.modelData.name || "")
                   textFormat: Text.PlainText
                   elide: Text.ElideRight
-                  color: catalogRow.modelData.tools === true ? root.fg : root.dimmed
+                  color: catalogRow.current ? Commons.Color.accent : (catalogRow.modelData.tools === true ? root.fg : root.dimmed)
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.body
                   font.bold: true
@@ -782,14 +926,10 @@ Panel {
                 font.pixelSize: Style.font.bodySmall
               }
 
-              Text {
+              Facts {
                 width: parent.width
-                text: String(catalogRow.modelData.facts || "")
-                textFormat: Text.PlainText
-                elide: Text.ElideRight
-                color: root.fg
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
+                owner: root
+                line: String(catalogRow.modelData.facts || "")
               }
             }
 
@@ -799,14 +939,9 @@ Panel {
               hoverEnabled: true
               cursorShape: Qt.PointingHandCursor
               onPositionChanged: function(mouse) {
-                var g = catalogArea.mapToGlobal(mouse.x, mouse.y)
-                if (g.x !== root.lastMouseX || g.y !== root.lastMouseY) {
-                  root.lastMouseX = g.x
-                  root.lastMouseY = g.y
-                  root.catalogIndex = catalogRow.index
-                }
+                if (root.pointerMoved(catalogArea, mouse)) root.catalogIndex = catalogRow.index
               }
-              onClicked: root.showVersions(catalogRow.modelData)
+              onClicked: if (root.settled()) root.showVersions(catalogRow.modelData)
             }
           }
         }
@@ -832,7 +967,10 @@ Panel {
             width: versionList.width
             height: versionText.implicitHeight + Style.space(14)
             radius: Style.cornerRadius
-            color: index === root.versionIndex ? Style.hoverFillFor(root.fg, Commons.Color.accent) : "transparent"
+            readonly property bool current: index === root.versionIndex
+            color: current ? root.rowFill : "transparent"
+
+            RowMark { visible: versionRow.current }
 
             Column {
               id: versionText
@@ -855,21 +993,31 @@ Panel {
                   text: String(versionRow.modelData.name || "")
                   textFormat: Text.PlainText
                   elide: Text.ElideMiddle
-                  color: versionRow.warning === "" ? root.fg : root.dimmed
+                  color: versionRow.current ? Commons.Color.accent : (versionRow.warning === "" ? root.fg : root.dimmed)
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.body
                   font.bold: true
                 }
 
-                Text {
+                Row {
                   id: versionFacts
                   anchors.right: parent.right
-                  anchors.baseline: versionName.baseline
-                  text: (versionRow.modelData.installed === true ? "installed · " : "") + String(versionRow.modelData.facts || "")
-                  textFormat: Text.PlainText
-                  color: versionRow.modelData.installed === true ? Commons.Color.accent : root.fg
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
+                  anchors.verticalCenter: versionName.verticalCenter
+                  spacing: Style.space(10)
+
+                  Repeater {
+                    model: (versionRow.modelData.installed === true ? ["✓ installed"] : [])
+                      .concat(String(versionRow.modelData.facts || "").split(" · "))
+
+                    Text {
+                      required property string modelData
+                      text: modelData
+                      textFormat: Text.PlainText
+                      color: modelData === "✓ installed" ? root.hue("green") : root.factHue(modelData)
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
+                    }
+                  }
                 }
               }
 
@@ -891,14 +1039,9 @@ Panel {
               hoverEnabled: true
               cursorShape: Qt.PointingHandCursor
               onPositionChanged: function(mouse) {
-                var g = versionArea.mapToGlobal(mouse.x, mouse.y)
-                if (g.x !== root.lastMouseX || g.y !== root.lastMouseY) {
-                  root.lastMouseX = g.x
-                  root.lastMouseY = g.y
-                  root.versionIndex = versionRow.index
-                }
+                if (root.pointerMoved(versionArea, mouse)) root.versionIndex = versionRow.index
               }
-              onClicked: root.edit(["pull", String(versionRow.modelData.name)])
+              onClicked: if (root.settled()) root.edit(["pull", String(versionRow.modelData.name)])
             }
           }
         }
@@ -1007,7 +1150,9 @@ Panel {
             width: folderList.width
             height: folderName.implicitHeight + Style.space(14)
             radius: Style.cornerRadius
-            color: (current || folderArea.containsMouse) ? Style.hoverFillFor(root.fg, Commons.Color.accent) : "transparent"
+            color: (current || folderArea.containsMouse) ? root.rowFill : "transparent"
+
+            RowMark { visible: folderRow.current }
 
             Text {
               id: folderName
@@ -1043,11 +1188,7 @@ Panel {
               hoverEnabled: true
               cursorShape: Qt.PointingHandCursor
               onPositionChanged: function(mouse) {
-                if (!root.hoverArmed) return
-                var g = folderArea.mapToGlobal(mouse.x, mouse.y)
-                if (g.x !== root.lastMouseX || g.y !== root.lastMouseY) {
-                  root.lastMouseX = g.x
-                  root.lastMouseY = g.y
+                if (root.pointerMoved(folderArea, mouse)) {
                   root.folderMoved = true
                   root.folderIndex = folderRow.index
                 }
@@ -1093,7 +1234,9 @@ Panel {
             width: modelList.width
             height: rowContent.implicitHeight + Style.space(16)
             radius: Style.cornerRadius
-            color: (current || rowArea.containsMouse) ? Style.hoverFillFor(root.fg, Commons.Color.accent) : "transparent"
+            color: (current || rowArea.containsMouse) ? root.rowFill : "transparent"
+
+            RowMark { visible: row.current }
 
             // Under the content, so the buttons in a row get their own clicks.
             MouseArea {
@@ -1102,17 +1245,11 @@ Panel {
               hoverEnabled: true
               cursorShape: Qt.PointingHandCursor
               onPositionChanged: function(mouse) {
-                if (!root.hoverArmed) return
-                var g = rowArea.mapToGlobal(mouse.x, mouse.y)
-                if (g.x !== root.lastMouseX || g.y !== root.lastMouseY) {
-                  root.lastMouseX = g.x
-                  root.lastMouseY = g.y
-                  root.selectedIndex = row.index
-                }
+                if (root.pointerMoved(rowArea, mouse)) root.selectedIndex = row.index
               }
               onClicked: {
-                if (root.removing !== "") root.removing = ""
-                else root.launch(row.modelData)
+                if (root.removing !== "") root.keepModel()
+                else if (root.settled()) root.launch(row.modelData)
               }
             }
 
@@ -1147,7 +1284,7 @@ Panel {
                   text: String(row.modelData.name || "")
                   textFormat: Text.PlainText
                   elide: Text.ElideMiddle
-                  color: row.modelData.ready === true ? root.fg : root.dimmed
+                  color: row.current ? Commons.Color.accent : (row.modelData.ready === true ? root.fg : root.dimmed)
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.body
                   font.bold: true
@@ -1177,14 +1314,10 @@ Panel {
                 font.pixelSize: Style.font.bodySmall
               }
 
-              Text {
+              Facts {
                 width: parent.width
-                text: String(row.modelData.facts || "")
-                textFormat: Text.PlainText
-                elide: Text.ElideRight
-                color: root.fg
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
+                owner: root
+                line: String(row.modelData.facts || "")
               }
 
               Text {
@@ -1229,7 +1362,7 @@ Panel {
                     foreground: root.fg
                     fontFamily: root.fontFamily
                     fontSize: Style.font.caption
-                    onClicked: root.removing = ""
+                    onClicked: root.keepModel()
                   }
 
                   Button {
