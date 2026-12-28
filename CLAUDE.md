@@ -7,10 +7,12 @@ local Ollama models with descriptions that launches opencode on one. See
 ## Files
 
 - `ollama-launcher` is the Python helper. It does all the data work:
-  `models`, `descriptions`, `credit`, `folders`, `launch`. Each command prints
-  one JSON object, even on an unexpected error.
+  `models`, `descriptions`, `credit`, `folders`, `launch`, `catalog`,
+  `versions`, `pull`, `pull-status`, `pull-cancel`, `remove`. Each command prints one JSON object,
+  even on an unexpected error. `pull` starts `pull-worker`, which runs detached
+  and holds `.pull.lock` for as long as it runs.
 - `BarWidget.qml` is the bar face and owns the credit; `Panel.qml` is the model
-  list and folder picker. The QML displays what the helper returns, adding
+  list, folder picker and add view. The QML displays what the helper returns, adding
   only formatting (amounts, dates).
 - `manifest.json` is the Omarchy plugin manifest.
 - `tests/test_helper.py` has the tests, including the manifest checks.
@@ -46,12 +48,15 @@ local Ollama models with descriptions that launches opencode on one. See
 - Never open the panel, launch opencode, or open any terminal or window on the
   user's desktop: it takes their focus while they type. Never run the
   helper's `launch` command at all; the tests mock `subprocess.Popen`.
-- `models` and `folders` are local only and safe to run. Run `credit` or
-  `descriptions` by hand only with a scratch cache,
+- `models` and `folders` are local only and safe to run. Run `credit`,
+  `descriptions`, `catalog` or `versions` by hand only with a scratch cache,
   `OLLAMA_LAUNCHER_CACHE=$(mktemp -d)`, so you don't change what the live bar
   shows. Never pass `credit --force` (it skips the rate-limit backoff), never
   call ollama.com directly, and never print the API key in
   `~/.config/omarchy/ollama-usage/api.key`.
+- `pull` and `remove` change the user's real Ollama models. By hand, use them
+  only with a scratch cache and on a small model you added yourself, and
+  remove it afterwards.
 - The plugin folder (`~/.config/omarchy/plugins/io.github.john-c-houser-tech.ollama-launcher`)
   is a symlink to this repo, and the shell doesn't hot-reload edits made
   through it. After a QML change, say so and run `omarchy restart shell` (the
