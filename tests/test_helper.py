@@ -449,6 +449,282 @@ class Launch(TempCache):
     self.assertIn("Couldn't open a terminal", result["error"])
 
 
+def library_row(name, badges, text="About it", age="1 year ago"):
+  """One model as ollama.com/library lists it (2026-12-28)."""
+  spans = "".join(f'<span  class="inline-flex items-center rounded-md bg-indigo-50">{b}</span>\n' for b in badges)
+  return (f'<li  class="flex">\n<a href="/library/{name}" class="group w-full">\n<span class="truncate">{name}</span>'
+          f'<p class="max-w-lg break-words text-md">{text}</p>{spans}<span >9M</span>'
+          f'<span class="hidden sm:flex">Updated&nbsp;</span>\n<span >{age}</span></a></li>')
+
+
+def version_row(name, text):
+  return (f'<a href="/library/{name}" class="sm:hidden flex">\n<p class="block">{name}</p>\n'
+          f'<p class="flex text-neutral-500">{text}</p></a>\n<a href="/library/{name}" class="block">{name}</a>')
+
+
+class Catalog(TempCache):
+  PAGE = "".join([library_row("plain", ["7b"]), library_row("coder", ["tools", "8b", "70b"], "Code &amp; more"),
+                  library_row("both", ["tools", "cloud", "27b"]), library_row("cloudy", ["tools", "cloud"]),
+                  library_row("embed", ["embedding", "33m"]), library_row("judge", ["tools", "decision", "4b"]),
+                  library_row("../x", ["tools"])])
+  VERSIONS = "".join([version_row("m:latest", "18GB - 19GB · 256K context window · Text · 1 week ago"),
+                      version_row("m:27b", "18GB - 19GB · 256K context window · Text · 1 week ago"),
+                      version_row("m:1b", "523MB · 40K context window · Text · 1 week ago"),
+                      version_row("m:27b-mlx", "19GB · 256K context window · Text · 1 week ago"),
+                      version_row("m:cloud", "- · 256K context window · Text · 1 week ago"),
+                      version_row("other:1b", "1GB · 4K context window · Text · 1 week ago")])
+
+  def test_lists_what_can_be_chatted_with_here_tools_first(self):
+    models = ol.parse_catalog(self.PAGE)
+    self.assertEqual([m["name"] for m in models], ["coder", "both", "plain"])
+    self.assertEqual(models[0], {"name": "coder", "description": "Code & more", "facts": "8b · 70b · tools",
+                                 "age": "1 year ago", "tools": True})
+    self.assertEqual(models[1]["facts"], "27b · tools")
+    self.assertEqual(models[2]["facts"], "7b · no tools")
+
+  def test_text_from_the_page_is_plain(self):
+    row = library_row("a", ["tools"], "x" + BIDI_OVERRIDE + "&lt;img src=y&gt;" + "z" * 500)
+    text = ol.parse_catalog(row)[0]["description"]
+    self.assertTrue(text.startswith("x<img src=y>"))  # shown as plain text by the QML
+    self.assertLessEqual(len(text), ol.MAX_DESCRIPTION)
+
+  def test_catalog_is_fetched_once_a_day(self):
+    with mock.patch.object(ol, "fetch_text", return_value=self.PAGE) as fetch:
+      first, second = ol.catalog(), ol.catalog()
+    self.assertEqual(fetch.call_count, 1)
+    self.assertEqual(fetch.call_args.args[0], "https://ollama.com/library")
+    self.assertEqual(first, second)
+
+  def test_old_list_beats_none(self):
+    old = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=9)).isoformat()
+    for answer in ({"side_effect": urllib.error.URLError("down")}, {"return_value": "<html>redesigned</html>"}):
+      with self.subTest(answer=answer), mock.patch.object(ol, "fetch_text", **answer):
+        ol.write_cache("catalog.json", {})
+        self.assertIn("still type a name", ol.catalog()["error"])
+        ol.write_cache("catalog.json", {"models": [{"name": "kept"}], "checkedAt": old})
+        self.assertEqual(ol.catalog()["models"], [{"name": "kept"}])
+
+  def test_versions(self):
+    tags = {"models": [{"name": "m:1b"}]}
+    with mock.patch.object(ol, "fetch_text", return_value=self.VERSIONS) as fetch, \
+         mock.patch.object(ol, "fetch_json", return_value=tags), mock.patch.object(ol, "memory_bytes", return_value=16_000_000_000):
+      result = ol.versions("m")
+      self.assertEqual(result, ol.versions("m"))
+    self.assertEqual(fetch.call_count, 1)
+    big, small = result["versions"]
+    self.assertEqual((big["name"], big["facts"], big["installed"]), ("m:27b", "18 GB – 19 GB · 256K context", False))
+    self.assertIn("Bigger than this computer's memory (16.0 GB)", big["warning"])
+    self.assertEqual(small, {"name": "m:1b", "facts": "523 MB · 40K context", "installed": True, "warning": ""})
+
+  def test_latest_is_kept_when_it_stands_alone(self):
+    page = version_row("m:latest", "4.1GB · 32K context window · Text · 1 year ago")
+    self.assertEqual([v["name"] for v in ol.parse_versions("m", page)], ["m:latest"])
+
+  def test_versions_failures(self):
+    with mock.patch.object(ol, "fetch_text", side_effect=AssertionError("must not fetch")):
+      self.assertIn("Not a model name", ol.versions("../x")["error"])
+    with mock.patch.object(ol, "fetch_text", side_effect=urllib.error.URLError("down")):
+      self.assertIn("Couldn't get the versions", ol.versions("m")["error"])
+    with mock.patch.object(ol, "fetch_text", return_value="<html></html>"):
+      self.assertIn("no versions of m", ol.versions("m")["error"])
+
+
+class AddAndRemove(TempCache):
+  def serve(self, events=(), status=200, hang=False):
+    """A stand-in Ollama; returns the requests it gets."""
+    seen, test = [], self
+    self.released = threading.Event()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+      def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'{"models": [{"name": "m:1"}]}')
+
+      def answer(self):
+        seen.append((self.command, self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+        self.send_response(status)
+        self.end_headers()
+        for event in events:
+          self.wfile.write(json.dumps(event).encode() + b"\n")
+        self.wfile.flush()
+        if hang:
+          test.released.wait(10)
+
+      do_POST = do_DELETE = answer
+
+      def log_message(self, *args):
+        pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
+    self.addCleanup(server.server_close)
+    self.addCleanup(server.shutdown)
+    self.addCleanup(self.released.set)
+    self.url = f"http://127.0.0.1:{server.server_port}"
+    patcher = mock.patch.object(ol, "OLLAMA", self.url)
+    patcher.start()
+    self.addCleanup(patcher.stop)
+    return seen
+
+  def work(self, model="m:1"):
+    """Run the worker here, with its notification and signal handler stubbed."""
+    with mock.patch.object(ol.subprocess, "run") as notify, mock.patch.object(ol.signal, "signal"):
+      return ol.pull_worker(model), notify
+
+  def test_what_people_paste(self):
+    for text, model in {
+      "qwen3:8b": "qwen3:8b",
+      "  qwen3  ": "qwen3",
+      "ollama run qwen3:8b": "qwen3:8b",
+      "ollama pull qwen3": "qwen3",
+      "ollama run --verbose qwen3:8b": "qwen3:8b",
+      "https://ollama.com/library/qwen3:8b": "qwen3:8b",
+      "https://ollama.com/library/qwen3/tags": "qwen3",
+      "https://www.ollama.com/library/qwen3?ref=x#top": "qwen3",
+      "ollama.com/someone/coder:latest": "someone/coder:latest",
+      "hf.co/user/Model-GGUF:Q4_K_M": "hf.co/user/Model-GGUF:Q4_K_M",
+    }.items():
+      self.assertEqual(ol.model_from_text(text), model, text)
+    for text in ("", "qwen3 8b", "ollama run", "-x", "$(id)", "a;b", "https://ollama.com/", "rm -rf /"):
+      self.assertEqual(ol.model_from_text(text), "", text)
+
+  def test_bad_and_cloud_names_start_nothing(self):
+    with mock.patch.object(ol.subprocess, "Popen") as popen:
+      self.assertIn("Not a model name", ol.pull("two words")["error"])
+      self.assertIn("cloud model", ol.pull("gpt-oss:120b-cloud")["error"])
+    popen.assert_not_called()
+
+  def test_one_download_at_a_time_and_the_worker_keeps_the_lock(self):
+    kept = []
+
+    def popen(argv, **options):
+      self.assertEqual(argv[-2:], ["pull-worker", "m:1"])
+      self.assertTrue(options["start_new_session"])
+      kept.extend(os.dup(fd) for fd in options["pass_fds"])  # as the worker would
+
+    with mock.patch.object(ol.subprocess, "Popen", side_effect=popen):
+      self.assertEqual(ol.pull("m:1")["pull"]["state"], "running")
+      self.assertIn("Already downloading m:1", ol.pull("other:1")["error"])
+    self.assertEqual(ol.pull_status()["pull"]["state"], "running")
+    os.close(kept.pop())  # the worker dies without a word
+    died = ol.pull_status()["pull"]
+    self.assertEqual(died["state"], "failed")
+    self.assertIn("stopped", died["label"])
+
+  def test_failed_start_is_reported_and_leaves_no_download(self):
+    with mock.patch.object(ol.subprocess, "Popen", side_effect=OSError(11, "Try later")):
+      self.assertIn("Couldn't start", ol.pull("m:1")["error"])
+    self.assertEqual(ol.pull_status()["pull"]["state"], "none")
+
+  def test_progress_adds_up_the_layers(self):
+    seen = self.serve([{"status": "pulling manifest"},
+                       {"status": "pulling a", "digest": "a", "total": 3_000_000_000, "completed": 3_000_000_000},
+                       {"status": "pulling b", "digest": "b", "total": 1_000_000_000}, {"status": "success"}])
+    views = []
+    write = ol.write_cache
+    with mock.patch.object(ol, "PULL_SAVE_SEC", 0), \
+         mock.patch.object(ol, "write_cache", side_effect=lambda name, value: (views.append(ol.pull_view(value)), write(name, value))):
+      result, notify = self.work()
+    self.assertEqual(seen, [("POST", "/api/pull", {"model": "m:1"})])
+    self.assertTrue(result["ok"])
+    self.assertEqual((views[-2]["label"], views[-2]["percent"]), ("3.0 GB of 4.0 GB · 75%", 75))
+    self.assertEqual(ol.pull_status()["pull"]["state"], "done")
+    self.assertIn("m:1 is ready", notify.call_args.args[0])
+
+  def test_failures_say_why(self):
+    for events, status, message in (
+      ([{"error": "pull model manifest: file does not exist"}], 200, "no model called m:1"),
+      ([{"error": "write: no space left on device"}], 200, "no space left"),
+      ([{"error": "requires a newer version of Ollama"}], 412, "newer version"),
+      ([{"status": "pulling manifest"}], 200, "cut off"),
+    ):
+      with self.subTest(message=message):
+        self.serve(events, status)
+        result, notify = self.work()
+        self.assertFalse(result["ok"])
+        self.assertIn(message, ol.pull_status()["pull"]["label"])
+        self.assertIn("m:1 didn't download", notify.call_args.args[0])
+
+  # The reason comes last, after a long signed address.
+  LOST = 'pull model: Get "https://x.example/' + "b" * 300 + '": dial tcp: lookup x.example: no such host'
+
+  def test_lost_connection_is_waited_out(self):
+    part = {"status": "p", "digest": "a", "total": 100, "completed": 40}
+    runs = iter([[{"error": self.LOST}], [part, {"error": self.LOST}], [{"status": "success"}]])
+    labels = []
+    with mock.patch.object(ol, "pull_events", side_effect=lambda model: next(runs)), \
+         mock.patch.object(ol.time, "sleep", side_effect=lambda seconds: labels.append(ol.pull_view(ol.read_cache("pull.json")))):
+      result, _ = self.work()
+    self.assertTrue(result["ok"])
+    self.assertEqual([view["state"] for view in labels], ["running", "running"])
+    self.assertEqual(labels[0]["label"], "No connection. Trying again shortly")
+    self.assertEqual(labels[1]["label"], "No connection. Trying again shortly · 40% saved")
+
+  def test_retries_end_and_start_over_with_progress(self):
+    amounts = iter([10, 20, *[20] * 50])
+    events = lambda model: [{"digest": "a", "total": 100, "completed": next(amounts)}, {"error": self.LOST}]
+    with mock.patch.object(ol, "PULL_RETRIES", 3), mock.patch.object(ol, "pull_events", side_effect=events) as pulls, \
+         mock.patch.object(ol.time, "sleep"):
+      result, _ = self.work()
+    self.assertEqual(pulls.call_count, 5)  # the first, then the second made progress and got three more
+    self.assertIn("connection was lost", result["error"])
+
+  def test_other_errors_are_not_retried(self):
+    with mock.patch.object(ol, "pull_events", return_value=[{"error": "write: no space left on device"}]) as pulls, \
+         mock.patch.object(ol.time, "sleep", side_effect=AssertionError("must not wait")):
+      result, _ = self.work()
+    self.assertEqual(pulls.call_count, 1)
+    self.assertIn("no space left", result["error"])
+
+  def test_error_text_is_plain_and_odd_state_is_ignored(self):
+    view = ol.pull_view({"state": "failed", "model": "m:1", "error": "a" + BIDI_OVERRIDE + "\x1bb"})
+    self.assertEqual(view["label"], "a b")
+    for state in ({}, {"state": "running", "model": "x;y"}, {"state": ["running"], "model": "m:1"}):
+      self.assertEqual(ol.pull_view(state)["state"], "none")
+    odd = ol.pull_view({"state": "running", "model": "m:1", "completed": "9", "total": True})
+    self.assertEqual((odd["label"], odd["percent"]), ("Starting…", 0))
+
+  def test_cancel_stops_a_real_worker(self):
+    seen = self.serve([{"status": "pulling a", "digest": "a", "total": 100, "completed": 1}], hang=True)
+    helper = Path(self.tmp.name) / "helper"
+    helper.write_text(HELPER.read_text().replace("http://127.0.0.1:11434", self.url))
+    with mock.patch.object(ol, "__file__", str(helper), create=True), \
+         mock.patch.dict(os.environ, {"OLLAMA_LAUNCHER_CACHE": str(ol.CACHE_DIR), "PATH": self.tmp.name}):
+      self.assertTrue(ol.pull("m:1")["ok"])
+    deadline = time.monotonic() + 10
+    while not seen and time.monotonic() < deadline:
+      time.sleep(0.02)
+    self.assertEqual(seen[0][1], "/api/pull")
+    self.assertTrue(ol.pull_cancel()["ok"])
+    self.assertEqual(ol.pull_status()["pull"]["state"], "none")
+    lock = ol.pull_lock()
+    self.assertIsNotNone(lock)
+    lock.close()
+
+  def test_cancel_clears_an_old_failure(self):
+    ol.write_cache("pull.json", {"state": "failed", "model": "m:1", "error": "x", "pid": os.getpid()})
+    with mock.patch.object(ol.os, "kill", side_effect=AssertionError("nothing is running")):
+      self.assertTrue(ol.pull_cancel()["ok"])
+    self.assertEqual(ol.pull_status()["pull"]["state"], "none")
+
+  def test_remove(self):
+    seen = self.serve()
+    self.assertEqual(ol.remove("m:1"), {"ok": True, "error": ""})
+    self.assertEqual(seen, [("DELETE", "/api/delete", {"model": "m:1"})])
+    self.assertIn("isn't installed", ol.remove("other:1")["error"])
+    self.assertIn("Not a model name", ol.remove("x;id")["error"])
+    self.assertEqual(len(seen), 1)
+
+  def test_remove_failure_says_why(self):
+    self.serve([{"error": "model is busy"}], 500)
+    self.assertEqual(ol.remove("m:1")["error"], "Couldn't remove m:1: model is busy")
+
+  def test_remove_note(self):
+    self.assertEqual(ol.remove_note({"size": "4.7 GB"}, []), "Frees 4.7 GB.")
+    self.assertIn("m:32k uses the same weights", ol.remove_note({"size": "4.7 GB"}, [{"name": "m:32k"}]))
+
+
 class Folders(TempCache):
   def make(self, root, name, age_days, git=False):
     path = root / name

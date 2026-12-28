@@ -34,6 +34,28 @@ Panel {
   // Set once the user moves in the folder list, so a late answer doesn't
   // jump the highlight away from what they're looking at.
   property bool folderMoved: false
+  // Adding a model: a text field in place of the list. The download itself
+  // belongs to the helper and goes on with the panel closed.
+  property bool adding: false
+  property string addError: ""
+  // What ollama.com offers, filtered here as the user types, then the
+  // versions of the model they chose.
+  property var catalog: []
+  property string catalogError: ""
+  property int catalogIndex: 0
+  property string family: ""
+  property var versions: []
+  property int versionIndex: 0
+  readonly property bool canBrowse: hostWidget && hostWidget.fetchDescriptions === true
+  // A tag, link or command says exactly what to download; a bare word searches.
+  readonly property bool exactName: /[:\/]|\S\s+\S/.test(addField.text)
+  readonly property var matches: root.adding && !root.exactName ? root.search(addField.text) : []
+  onMatchesChanged: root.catalogIndex = 0
+  property var pull: ({})
+  readonly property bool pulling: root.pull.state === "running"
+  // The model waiting for a yes to its removal, by name: a refresh can
+  // reorder the list meanwhile.
+  property string removing: ""
   property string startPath: ""
   property string startName: ""
   readonly property string startLabel: root.startName !== "" ? root.startName : root.projectDir
@@ -55,12 +77,15 @@ Panel {
     root.launchError = ""
     root.descriptionsTried = false
     root.picking = false
+    root.adding = false
+    root.removing = ""
     root.startPath = ""
     root.startName = ""
     root.folders = []
     root.folderError = ""
     root.moreFolders = 0
     refresh()
+    checkPull()
     if (hostWidget) hostWidget.refreshCredit()
   }
   function openFromHotkey() { open() }
@@ -73,7 +98,8 @@ Panel {
   }
 
   function refresh() {
-    if (listProc.running) return
+    if (listProc.running) { listProc.again = true; return }
+    listProc.again = false
     root.loading = true
     listProc.killed = false
     listProc.command = ["python3", "-I", "-B", root.helper, "models"]
@@ -101,9 +127,115 @@ Panel {
     if (root.models.length > 0) launch(root.models[root.selectedIndex])
   }
 
+  // ---- Adding and removing models.
+  function startAdding() {
+    root.picking = false
+    root.removing = ""
+    root.addError = ""
+    root.adding = true
+    root.family = ""
+    addField.text = ""
+    Qt.callLater(addField.forceActiveFocus)
+    if (root.canBrowse && !catalogProc.running) {
+      root.catalogError = ""
+      catalogProc.command = ["python3", "-I", "-B", root.helper, "catalog"]
+      catalogProc.running = true
+    }
+  }
+
+  function stopAdding() {
+    root.adding = false
+    root.family = ""
+    keyCatcher.forceActiveFocus()
+  }
+
+  // Models whose name starts with the text, then those with it in the name,
+  // then in the description or facts ("vision", "14b").
+  function search(text) {
+    var wanted = String(text).trim().toLowerCase()
+    if (wanted === "") return root.catalog
+    var found = [[], [], []]
+    for (var i = 0; i < root.catalog.length; i++) {
+      var m = root.catalog[i]
+      var at = String(m.name).indexOf(wanted)
+      if (at >= 0) found[at === 0 ? 0 : 1].push(m)
+      else if ((String(m.description) + " " + String(m.facts)).toLowerCase().indexOf(wanted) >= 0) found[2].push(m)
+    }
+    return found[0].concat(found[1], found[2])
+  }
+
+  function submitAdd() {
+    if (root.matches.length > 0) showVersions(root.matches[root.catalogIndex])
+    else if (addField.text.trim() !== "") root.edit(["pull", addField.text])
+  }
+
+  function showVersions(model) {
+    if (!model) return
+    root.addError = ""
+    root.versions = []
+    root.versionIndex = 0
+    root.family = String(model.name)
+    keyCatcher.forceActiveFocus()
+    // Stopping an earlier lookup first; its answer is for another model.
+    versionsProc.running = false
+    versionsProc.family = root.family
+    versionsProc.command = ["python3", "-I", "-B", root.helper, "versions", root.family]
+    versionsProc.running = true
+  }
+
+  function backToCatalog() {
+    root.family = ""
+    root.addError = ""
+    addField.forceActiveFocus()
+  }
+
+  function pullSelected() {
+    if (root.versions.length > 0) root.edit(["pull", String(root.versions[root.versionIndex].name)])
+  }
+
+  function askRemove(model) {
+    if (!model || editProc.running) return
+    root.launchError = ""
+    root.removing = String(model.name)
+  }
+
+  // One change at a time: download, stop a download, or remove.
+  function edit(args) {
+    if (editProc.running) return
+    root.addError = ""
+    root.launchError = ""
+    pullCheck.outdated = true
+    editProc.action = args[0]
+    editProc.command = ["python3", "-I", "-B", root.helper].concat(args)
+    editProc.running = true
+  }
+
+  function editDone(result) {
+    var error = result.ok === true ? "" : String(result.error || "That didn't work.").slice(0, 300)
+    if (editProc.action === "remove") {
+      root.removing = ""
+      root.launchError = error
+      root.refresh()
+    } else if (error !== "") {
+      if (root.adding) root.addError = error
+      else root.launchError = error
+    } else {
+      root.pull = result.pull || {}
+      if (editProc.action === "pull" && root.adding) root.stopAdding()
+    }
+  }
+
+  function checkPull() {
+    if (pullCheck.running || editProc.running) return
+    pullCheck.outdated = false
+    pullCheck.command = ["python3", "-I", "-B", root.helper, "pull-status"]
+    pullCheck.running = true
+  }
+
   function togglePicker() {
     if (root.picking) { root.picking = false; return }
     root.picking = true
+    root.removing = ""
     root.folderIndex = 0
     root.folderMoved = false
     root.folderError = ""
@@ -155,10 +287,99 @@ Panel {
 
   Timer { id: descDeadline; interval: 20000; onTriggered: if (descProc.running) descProc.running = false }
 
+  Timer {
+    interval: 1000
+    repeat: true
+    running: root.opened && root.pulling
+    onTriggered: root.checkPull()
+  }
+
+  Process {
+    id: pullCheck
+    // Set when a change starts while this is reading, which makes its answer
+    // older than the change.
+    property bool outdated: false
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        if (pullCheck.outdated) return
+        try {
+          var next = JSON.parse(text).pull || {}
+          var finished = root.pulling && next.state === "done"
+          root.pull = next
+          if (finished) {
+            root.descriptionsTried = false  // the new model has none yet
+            root.refresh()
+          }
+        } catch (e) {}
+      }
+    }
+  }
+
+  Timer {
+    id: catalogDeadline
+    interval: 30000
+    onTriggered: { catalogProc.running = false; versionsProc.running = false }
+  }
+
+  Process {
+    id: catalogProc
+    onRunningChanged: if (running) catalogDeadline.restart()
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        try {
+          var parsed = JSON.parse(text.length > 2097152 ? "{}" : text)
+          root.catalog = Array.isArray(parsed.models) ? parsed.models : []
+          root.catalogError = parsed.ok === true ? "" : String(parsed.error || "")
+        } catch (e) {
+          root.catalogError = "Couldn't get the list of models from ollama.com. You can still type a name."
+        }
+      }
+    }
+  }
+
+  Process {
+    id: versionsProc
+    property string family: ""
+    onRunningChanged: if (running) catalogDeadline.restart()
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        if (root.family === "" || versionsProc.family !== root.family) return
+        try {
+          var parsed = JSON.parse(text)
+          root.versions = Array.isArray(parsed.versions) ? parsed.versions.slice(0, 100) : []
+          root.addError = parsed.ok === true ? "" : String(parsed.error || "")
+        } catch (e) {
+          root.addError = "Couldn't get the versions from ollama.com."
+        }
+      }
+    }
+  }
+
+  Process {
+    id: editProc
+    property string action: ""
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var result = {}
+        try { result = JSON.parse(text) } catch (e) {}
+        root.editDone(result)
+      }
+    }
+  }
+
   Process {
     id: listProc
     property bool killed: false
-    onRunningChanged: running ? listDeadline.restart() : listDeadline.stop()
+    property bool again: false  // asked for while running, so it may have missed a change
+    onRunningChanged: {
+      if (running) { listDeadline.restart(); return }
+      listDeadline.stop()
+      if (again) Qt.callLater(root.refresh)
+    }
     onExited: root.loading = false
     stdout: StdioCollector {
       waitForEnd: true
@@ -173,9 +394,13 @@ Panel {
           root.error = "Couldn't read the helper's answer."
           return
         }
+        // Keep the highlight on its model when others come or go.
+        var selected = root.models[root.selectedIndex] ? String(root.models[root.selectedIndex].name) : ""
         root.models = Array.isArray(parsed.models) ? parsed.models.slice(0, 100) : []
         root.error = parsed.ok === true ? "" : String(parsed.error || "Couldn't list models.")
-        if (root.selectedIndex >= root.models.length) root.selectedIndex = Math.max(0, root.models.length - 1)
+        var kept = root.models.findIndex(function(m) { return String(m.name) === selected })
+        root.selectedIndex = kept >= 0 ? kept : Math.max(0, Math.min(root.selectedIndex, root.models.length - 1))
+        if (!root.models.some(function(m) { return String(m.name) === root.removing })) root.removing = ""
         if (parsed.descriptionsDue === true && parsed.families && parsed.families.length > 0) {
           var families = []
           for (var i = 0; i < parsed.families.length; i++) families.push(String(parsed.families[i]))
@@ -267,12 +492,21 @@ Panel {
     PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
-      // Esc backs out of the folder list before it closes the panel.
-      onCloseRequested: root.picking ? root.picking = false : root.close()
+      blocked: root.adding && root.family === ""  // the text field gets the keys
+      // Esc backs out of a question or the folder list before it closes the panel.
+      onCloseRequested: {
+        if (root.adding) root.backToCatalog()
+        else if (root.removing !== "") root.removing = ""
+        else if (root.picking) root.picking = false
+        else root.close()
+      }
       onTabRequested: function(direction) { root.switchPanel(direction) }
       onMoveRequested: function(dx, dy) {
         if (dy === 0) return
-        if (root.picking) {
+        root.removing = ""
+        if (root.adding) {
+          root.versionIndex = Math.max(0, Math.min(root.versions.length - 1, root.versionIndex + dy))
+        } else if (root.picking) {
           if (root.folders.length > 0) {
             root.folderMoved = true
             root.folderIndex = Math.max(0, Math.min(root.folders.length - 1, root.folderIndex + dy))
@@ -283,9 +517,17 @@ Panel {
       }
       // Return emits both returnRequested and activateRequested; Space only
       // the latter. One handler, so Return can't act twice.
-      onActivateRequested: root.picking ? root.chooseSelectedFolder() : root.launchSelected()
+      onActivateRequested: {
+        if (root.adding) root.pullSelected()
+        else if (root.removing !== "") root.edit(["remove", root.removing])
+        else if (root.picking) root.chooseSelectedFolder()
+        else root.launchSelected()
+      }
+      onDeleteRequested: if (!root.picking && !root.adding && root.models.length > 0) root.askRemove(root.models[root.selectedIndex])
       onTextKey: function(text) {
+        if (root.adding) return
         if (text === "f") root.togglePicker()
+        else if (text === "a") root.startAdding()
         else if (text === "r" && !root.picking) root.refresh()
       }
 
@@ -302,14 +544,33 @@ Panel {
           bottomPadding: Style.space(4)
           spacing: Style.space(2)
 
-          Text {
+          Item {
             width: parent.width
-            text: root.picking ? "Start opencode in" : "Local models"
-            textFormat: Text.PlainText
-            color: root.fg
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.title
-            font.bold: true
+            height: Math.max(title.implicitHeight, addButton.implicitHeight)
+
+            Text {
+              id: title
+              anchors.verticalCenter: parent.verticalCenter
+              text: root.adding ? (root.family !== "" ? "Add " + root.family : "Add a model") : (root.picking ? "Start opencode in" : "Local models")
+              textFormat: Text.PlainText
+              color: root.fg
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.title
+              font.bold: true
+            }
+
+            Button {
+              id: addButton
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              visible: !root.adding && !root.picking
+              text: "+ Add"
+              bordered: true
+              foreground: root.fg
+              fontFamily: root.fontFamily
+              fontSize: Style.font.caption
+              onClicked: root.startAdding()
+            }
           }
 
           Text {
@@ -328,6 +589,7 @@ Panel {
 
         // ---- Start folder: click (or f) to choose another one.
         Rectangle {
+          visible: !root.adding
           x: Style.space(8)
           width: parent.width - Style.space(16)
           height: startRow.implicitHeight + Style.space(12)
@@ -387,6 +649,340 @@ Panel {
         }
 
         PanelSeparator { width: parent.width }
+
+        // ---- Model to add: search what ollama.com has, or say it exactly.
+        Column {
+          visible: root.adding
+          x: Style.space(16)
+          width: parent.width - Style.space(32)
+          topPadding: Style.space(4)
+          bottomPadding: Style.space(4)
+          spacing: Style.space(8)
+
+          TextField {
+            id: addField
+            width: parent.width
+            visible: root.family === ""
+            placeholderText: root.canBrowse ? "Search, or paste a link or exact name" : "qwen3:8b"
+            maximumLength: 400
+            foreground: root.fg
+            font.family: root.fontFamily
+            onAccepted: root.submitAdd()
+            onTextEdited: root.addError = ""
+            Keys.onEscapePressed: root.stopAdding()
+            Keys.onDownPressed: root.catalogIndex = Math.max(0, Math.min(root.matches.length - 1, root.catalogIndex + 1))
+            Keys.onUpPressed: root.catalogIndex = Math.max(0, root.catalogIndex - 1)
+          }
+
+          Text {
+            width: parent.width
+            visible: text !== ""
+            text: {
+              if (root.addError !== "") return root.addError
+              if (root.family !== "") return root.versions.length === 0 ? "Reading versions…" : ""
+              if (root.exactName) return ""
+              if (!root.canBrowse) return "Type a name, or paste an ollama.com link or an \"ollama run\" command."
+              if (root.catalog.length === 0) return root.catalogError !== "" ? root.catalogError : "Reading the list from ollama.com…"
+              return root.matches.length === 0 ? "Nothing in the list matches. Enter tries it as a model name." : ""
+            }
+            textFormat: Text.PlainText
+            wrapMode: Text.WordWrap
+            color: root.addError === "" ? root.dimmed : (root.bar ? root.bar.urgent : Commons.Color.urgent)
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
+          }
+
+          Button {
+            visible: !root.canBrowse || root.catalogError !== ""
+            text: "Browse ollama.com"
+            bordered: true
+            foreground: root.fg
+            fontFamily: root.fontFamily
+            fontSize: Style.font.caption
+            onClicked: {
+              Quickshell.execDetached(["omarchy-launch-browser", "https://ollama.com/search"])
+              root.close()
+            }
+          }
+        }
+
+        ListView {
+          id: catalogList
+          visible: root.adding && root.family === "" && count > 0
+          width: parent.width
+          height: visible ? Math.min(contentHeight, Style.space(420)) : 0
+          clip: true
+          spacing: Style.space(2)
+          boundsBehavior: Flickable.StopAtBounds
+          model: root.matches
+          currentIndex: root.catalogIndex
+          onCurrentIndexChanged: if (count > 0) positionViewAtIndex(currentIndex, ListView.Contain)
+          onModelChanged: positionViewAtBeginning()
+
+          delegate: Rectangle {
+            id: catalogRow
+            required property var modelData
+            required property int index
+            readonly property bool current: index === root.catalogIndex
+
+            width: catalogList.width
+            height: catalogText.implicitHeight + Style.space(14)
+            radius: Style.cornerRadius
+            color: current ? Style.hoverFillFor(root.fg, Commons.Color.accent) : "transparent"
+
+            Column {
+              id: catalogText
+              anchors.left: parent.left
+              anchors.leftMargin: Style.space(16)
+              anchors.right: parent.right
+              anchors.rightMargin: Style.space(16)
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(2)
+
+              Item {
+                width: parent.width
+                height: catalogName.implicitHeight
+
+                Text {
+                  id: catalogName
+                  anchors.left: parent.left
+                  anchors.right: catalogAge.left
+                  anchors.rightMargin: Style.space(8)
+                  text: String(catalogRow.modelData.name || "")
+                  textFormat: Text.PlainText
+                  elide: Text.ElideRight
+                  color: catalogRow.modelData.tools === true ? root.fg : root.dimmed
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.body
+                  font.bold: true
+                }
+
+                Text {
+                  id: catalogAge
+                  anchors.right: parent.right
+                  anchors.baseline: catalogName.baseline
+                  text: String(catalogRow.modelData.age || "")
+                  textFormat: Text.PlainText
+                  color: root.dimmed
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
+              }
+
+              Text {
+                width: parent.width
+                visible: text !== ""
+                text: String(catalogRow.modelData.description || "")
+                textFormat: Text.PlainText
+                wrapMode: Text.WordWrap
+                maximumLineCount: 2
+                elide: Text.ElideRight
+                color: root.dimmed
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.bodySmall
+              }
+
+              Text {
+                width: parent.width
+                text: String(catalogRow.modelData.facts || "")
+                textFormat: Text.PlainText
+                elide: Text.ElideRight
+                color: root.fg
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+              }
+            }
+
+            MouseArea {
+              id: catalogArea
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onPositionChanged: function(mouse) {
+                var g = catalogArea.mapToGlobal(mouse.x, mouse.y)
+                if (g.x !== root.lastMouseX || g.y !== root.lastMouseY) {
+                  root.lastMouseX = g.x
+                  root.lastMouseY = g.y
+                  root.catalogIndex = catalogRow.index
+                }
+              }
+              onClicked: root.showVersions(catalogRow.modelData)
+            }
+          }
+        }
+
+        ListView {
+          id: versionList
+          visible: root.adding && root.family !== "" && count > 0
+          width: parent.width
+          height: visible ? Math.min(contentHeight, Style.space(420)) : 0
+          clip: true
+          spacing: Style.space(2)
+          boundsBehavior: Flickable.StopAtBounds
+          model: root.versions
+          currentIndex: root.versionIndex
+          onCurrentIndexChanged: if (count > 0) positionViewAtIndex(currentIndex, ListView.Contain)
+
+          delegate: Rectangle {
+            id: versionRow
+            required property var modelData
+            required property int index
+            readonly property string warning: String(modelData.warning || "")
+
+            width: versionList.width
+            height: versionText.implicitHeight + Style.space(14)
+            radius: Style.cornerRadius
+            color: index === root.versionIndex ? Style.hoverFillFor(root.fg, Commons.Color.accent) : "transparent"
+
+            Column {
+              id: versionText
+              anchors.left: parent.left
+              anchors.leftMargin: Style.space(16)
+              anchors.right: parent.right
+              anchors.rightMargin: Style.space(16)
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(2)
+
+              Item {
+                width: parent.width
+                height: versionName.implicitHeight
+
+                Text {
+                  id: versionName
+                  anchors.left: parent.left
+                  anchors.right: versionFacts.left
+                  anchors.rightMargin: Style.space(8)
+                  text: String(versionRow.modelData.name || "")
+                  textFormat: Text.PlainText
+                  elide: Text.ElideMiddle
+                  color: versionRow.warning === "" ? root.fg : root.dimmed
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.body
+                  font.bold: true
+                }
+
+                Text {
+                  id: versionFacts
+                  anchors.right: parent.right
+                  anchors.baseline: versionName.baseline
+                  text: (versionRow.modelData.installed === true ? "installed · " : "") + String(versionRow.modelData.facts || "")
+                  textFormat: Text.PlainText
+                  color: versionRow.modelData.installed === true ? Commons.Color.accent : root.fg
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
+              }
+
+              Text {
+                width: parent.width
+                visible: versionRow.warning !== ""
+                text: "⚠ " + versionRow.warning
+                textFormat: Text.PlainText
+                wrapMode: Text.WordWrap
+                color: root.bar ? root.bar.urgent : Commons.Color.urgent
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+              }
+            }
+
+            MouseArea {
+              id: versionArea
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onPositionChanged: function(mouse) {
+                var g = versionArea.mapToGlobal(mouse.x, mouse.y)
+                if (g.x !== root.lastMouseX || g.y !== root.lastMouseY) {
+                  root.lastMouseX = g.x
+                  root.lastMouseY = g.y
+                  root.versionIndex = versionRow.index
+                }
+              }
+              onClicked: root.edit(["pull", String(versionRow.modelData.name)])
+            }
+          }
+        }
+
+        // ---- The download, while it runs or after it failed.
+        Column {
+          visible: !root.adding && !root.picking && (root.pulling || root.pull.state === "failed")
+          x: Style.space(16)
+          width: parent.width - Style.space(32)
+          topPadding: Style.space(4)
+          bottomPadding: Style.space(6)
+          spacing: Style.space(6)
+
+          Text {
+            width: parent.width
+            text: (root.pulling ? "Downloading " : "Couldn't download ") + String(root.pull.model || "")
+            textFormat: Text.PlainText
+            elide: Text.ElideMiddle
+            color: root.fg
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.body
+            font.bold: true
+          }
+
+          Rectangle {
+            visible: root.pulling
+            width: parent.width
+            height: Style.space(4)
+            radius: height / 2
+            color: Qt.darker(root.fg, 2.6)
+
+            Rectangle {
+              width: parent.width * Math.max(0, Math.min(100, Number(root.pull.percent) || 0)) / 100
+              height: parent.height
+              radius: parent.radius
+              color: Commons.Color.accent
+            }
+          }
+
+          Item {
+            width: parent.width
+            height: Math.max(pullLabel.implicitHeight, pullButtons.implicitHeight)
+
+            Text {
+              id: pullLabel
+              anchors.left: parent.left
+              anchors.right: pullButtons.left
+              anchors.rightMargin: Style.space(8)
+              anchors.verticalCenter: parent.verticalCenter
+              text: String(root.pull.label || "")
+              textFormat: Text.PlainText
+              wrapMode: Text.WordWrap
+              color: root.pulling ? root.dimmed : (root.bar ? root.bar.urgent : Commons.Color.urgent)
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+            }
+
+            Row {
+              id: pullButtons
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(6)
+
+              Button {
+                visible: !root.pulling
+                text: "Try again"
+                bordered: true
+                foreground: root.fg
+                fontFamily: root.fontFamily
+                fontSize: Style.font.caption
+                onClicked: root.edit(["pull", String(root.pull.model)])
+              }
+
+              Button {
+                text: root.pulling ? "Cancel" : "Dismiss"
+                bordered: true
+                foreground: root.fg
+                fontFamily: root.fontFamily
+                fontSize: Style.font.caption
+                onClicked: root.edit(["pull-cancel"])
+              }
+            }
+          }
+        }
 
         // ---- Folder rows (while choosing).
         ListView {
@@ -478,7 +1074,7 @@ Panel {
         // ---- Model rows.
         ListView {
           id: modelList
-          visible: !root.picking
+          visible: !root.picking && !root.adding
           width: parent.width
           height: visible ? Math.min(contentHeight, Style.space(520)) : 0
           clip: true
@@ -492,11 +1088,46 @@ Panel {
             required property int index
             readonly property bool current: index === root.selectedIndex
             readonly property string warning: String(modelData.warning || "")
+            readonly property bool asking: root.removing !== "" && String(modelData.name) === root.removing
 
             width: modelList.width
             height: rowContent.implicitHeight + Style.space(16)
             radius: Style.cornerRadius
             color: (current || rowArea.containsMouse) ? Style.hoverFillFor(root.fg, Commons.Color.accent) : "transparent"
+
+            // Under the content, so the buttons in a row get their own clicks.
+            MouseArea {
+              id: rowArea
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onPositionChanged: function(mouse) {
+                if (!root.hoverArmed) return
+                var g = rowArea.mapToGlobal(mouse.x, mouse.y)
+                if (g.x !== root.lastMouseX || g.y !== root.lastMouseY) {
+                  root.lastMouseX = g.x
+                  root.lastMouseY = g.y
+                  root.selectedIndex = row.index
+                }
+              }
+              onClicked: {
+                if (root.removing !== "") root.removing = ""
+                else root.launch(row.modelData)
+              }
+            }
+
+            PanelActionButton {
+              anchors.right: parent.right
+              anchors.rightMargin: Style.space(10)
+              y: Style.space(4)
+              visible: row.current && !row.asking
+              iconText: "\u{F01B4}"
+              tooltipText: "Remove"
+              foreground: root.dimmed
+              hoverColor: root.bar ? root.bar.urgent : Commons.Color.urgent
+              fontFamily: root.fontFamily
+              onClicked: root.askRemove(row.modelData)
+            }
 
             Column {
               id: rowContent
@@ -512,8 +1143,10 @@ Panel {
                 spacing: Style.space(8)
 
                 Text {
+                  width: Math.min(implicitWidth, parent.width - Style.space(110))
                   text: String(row.modelData.name || "")
                   textFormat: Text.PlainText
+                  elide: Text.ElideMiddle
                   color: row.modelData.ready === true ? root.fg : root.dimmed
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.body
@@ -564,23 +1197,51 @@ Panel {
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
               }
-            }
 
-            MouseArea {
-              id: rowArea
-              anchors.fill: parent
-              hoverEnabled: true
-              cursorShape: Qt.PointingHandCursor
-              onPositionChanged: function(mouse) {
-                if (!root.hoverArmed) return
-                var g = rowArea.mapToGlobal(mouse.x, mouse.y)
-                if (g.x !== root.lastMouseX || g.y !== root.lastMouseY) {
-                  root.lastMouseX = g.x
-                  root.lastMouseY = g.y
-                  root.selectedIndex = row.index
+              Item {
+                visible: row.asking
+                width: parent.width
+                height: visible ? Math.max(removeText.implicitHeight, removeButtons.implicitHeight) : 0
+
+                Text {
+                  id: removeText
+                  anchors.left: parent.left
+                  anchors.right: removeButtons.left
+                  anchors.rightMargin: Style.space(8)
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: "Remove this model? " + String(row.modelData.removeNote || "")
+                  textFormat: Text.PlainText
+                  wrapMode: Text.WordWrap
+                  color: root.bar ? root.bar.urgent : Commons.Color.urgent
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.bodySmall
+                }
+
+                Row {
+                  id: removeButtons
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  spacing: Style.space(6)
+
+                  Button {
+                    text: "Keep"
+                    bordered: true
+                    foreground: root.fg
+                    fontFamily: root.fontFamily
+                    fontSize: Style.font.caption
+                    onClicked: root.removing = ""
+                  }
+
+                  Button {
+                    text: "Remove"
+                    bordered: true
+                    foreground: root.bar ? root.bar.urgent : Commons.Color.urgent
+                    fontFamily: root.fontFamily
+                    fontSize: Style.font.caption
+                    onClicked: root.edit(["remove", root.removing])
+                  }
                 }
               }
-              onClicked: root.launch(row.modelData)
             }
           }
         }
@@ -589,10 +1250,10 @@ Panel {
         Text {
           x: Style.space(16)
           width: parent.width - Style.space(32)
-          visible: !root.picking && text !== ""
+          visible: !root.picking && !root.adding && text !== ""
           text: root.loading && root.models.length === 0 ? "Reading models…"
             : (root.error !== "" ? root.error
-            : (root.models.length === 0 ? "No local models. Pull one with: ollama pull <model>" : ""))
+            : (root.models.length === 0 ? "No local models yet. Press a to add one." : ""))
           textFormat: Text.PlainText
           wrapMode: Text.WordWrap
           color: root.dimmed
@@ -603,7 +1264,7 @@ Panel {
         Text {
           x: Style.space(16)
           width: parent.width - Style.space(32)
-          visible: !root.picking && root.launchError !== ""
+          visible: !root.picking && !root.adding && root.launchError !== ""
           text: root.launchError
           textFormat: Text.PlainText
           wrapMode: Text.WordWrap
@@ -625,8 +1286,11 @@ Panel {
             anchors.right: parent.right
             anchors.rightMargin: Style.space(16)
             anchors.verticalCenter: parent.verticalCenter
-            text: root.picking ? "↵ choose · ↑↓ move · esc back"
-              : "Click or ↵ opens opencode · f folder · r refresh · esc"
+            text: root.adding ? (root.matches.length > 0 && root.family === "" ? "↵ versions · ↑↓ move · esc back"
+                : (root.family !== "" ? "↵ download · ↑↓ move · esc back" : "↵ download · esc back"))
+              : (root.removing !== "" ? "↵ remove · esc keep"
+              : (root.picking ? "↵ choose · ↑↓ move · esc back"
+              : "↵ opencode · a add · x remove · f folder · r refresh · esc"))
             textFormat: Text.PlainText
             elide: Text.ElideMiddle
             color: root.dimmed

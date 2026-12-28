@@ -13,6 +13,15 @@ Commands (each prints one JSON object on stdout):
                 first. The panel starts at the base every time it opens.
   launch <model> <directory>
                 Open a terminal running opencode on that local model.
+  catalog       The models in the ollama.com library, for the add view.
+  versions <family>
+                One library model's versions with their download sizes.
+  pull <text>   Start downloading a model in the background. Takes a model
+                name, an ollama.com link or an `ollama run` command.
+  pull-status   How that download is going.
+  pull-cancel   Stop it, or clear the message a failed one left.
+  remove <model>
+                Delete a local model.
 
 Network use, all over HTTPS with timeouts and size limits:
   - ollama.com/api/balance with the API key in
@@ -22,7 +31,11 @@ Network use, all over HTTPS with timeouts and size limits:
   - ollama.com/library/<name> page description, at most once a week per
     model family. A local model with no parent model is looked up under its
     own name.
-Everything else talks to the local Ollama at 127.0.0.1:11434.
+  - ollama.com/library, the list of every model there, and the same per-model
+    pages for their versions: only when asked for in the add view, and at most
+    once a day each.
+Everything else talks to the local Ollama at 127.0.0.1:11434, which does the
+downloading for `pull` itself.
 """
 
 from __future__ import annotations
@@ -30,6 +43,7 @@ from __future__ import annotations
 import datetime as dt
 import fcntl
 import html
+import http.client
 import json
 import os
 import re
@@ -37,6 +51,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 import urllib.error
 import urllib.request
@@ -51,6 +66,10 @@ CACHE_DIR = Path(os.environ.get("OLLAMA_LAUNCHER_CACHE") or Path(os.environ.get(
 LOCAL_TIMEOUT = 5
 REMOTE_TIMEOUT = 8
 MAX_BYTES = 1 << 20
+MAX_CATALOG_BYTES = 8 << 20  # the library page was 1 MB with 286 models
+MAX_CATALOG = 1000
+CATALOG_TTL_SEC = 86400
+CATALOG_TIMEOUT = 15
 MAX_MODELS = 100
 CREDIT_FRESH_SEC = 60
 CREDIT_ERROR_BACKOFF_SEC = 120
@@ -69,10 +88,30 @@ OLLAMA_DEFAULT_CONTEXT = 4096
 # tokens; below this the start of a conversation can be cut off silently.
 MIN_OPENCODE_CONTEXT = 16384
 OPENCODE_PROVIDER = "ollama"
+# Ollama sends nothing while it checks a finished download's hash, which takes
+# minutes for a large model on a slow disk.
+PULL_SILENCE_SEC = 900
+PULL_SAVE_SEC = 0.5
+# Ollama gives up about a minute after the connection drops. It keeps what has
+# arrived, so the worker asks again; the count starts over when more arrives.
+PULL_RETRIES = 20
+PULL_RETRY_SEC = 30
+CONNECTION_TROUBLE = re.compile(r"no such host|max retries|timeout|timed out|deadline exceeded|connection (?:refused|reset)|"
+                                r"unreachable|server misbehaving|TLS handshake|\bEOF\b", re.IGNORECASE)
+REMOVE_TIMEOUT = 30
 
 MODEL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-/]{0,150}(:[A-Za-z0-9._\-]{1,80})?$")
 LIBRARY_NAME = re.compile(r"^[a-z0-9][a-z0-9._\-]{0,80}(/[a-z0-9][a-z0-9._\-]{0,80})?$")
 META_DESCRIPTION = re.compile(r'<meta\s+name="description"\s+content="([^"]{1,2000})"', re.IGNORECASE)
+
+
+LIBRARY_ROW = re.compile(r'<a href="/library/([^"/:]{1,81})"(.*?)</a>', re.DOTALL)
+LIBRARY_TEXT = re.compile(r'<p class="[^"]*break-words[^"]*">([^<]{0,2000})</p>')
+LIBRARY_BADGE = re.compile(r'<span\s+class="[^"]*rounded-md[^"]*">\s*([^<]{1,40}?)\s*</span>')
+LIBRARY_AGE = re.compile(r'Updated&nbsp;</span>\s*<span\s*>\s*([^<]{1,40}?)\s*</span>')
+# The narrow-screen row of the versions table: "5.2GB · 40K context window · Text · 1 year ago".
+VERSION_ROW = re.compile(r'<a href="/library/([^"/]{1,170})" class="sm:hidden.*?<p class="flex text-neutral-500">([^<]{1,200})</p>', re.DOTALL)
+ABILITIES = ("tools", "thinking", "vision", "audio", "embedding", "decision", "cloud")
 
 
 class Budget(Exception):
@@ -141,10 +180,10 @@ def fetch_json(url: str, timeout: float, body: dict | None = None, key: str = ""
   return payload
 
 
-def fetch_text(url: str, timeout: float) -> str:
+def fetch_text(url: str, timeout: float, limit: int = MAX_BYTES) -> str:
   request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "text/html"})
   with urllib.request.urlopen(request, timeout=timeout) as response:
-    return response.read(MAX_BYTES).decode("utf-8", "replace")
+    return response.read(limit).decode("utf-8", "replace")
 
 
 def read_cache(name: str) -> dict:
@@ -223,6 +262,11 @@ def human_bytes(n) -> str:
       return f"{n:.0f} {unit}" if unit in ("B", "KB") else f"{n:.1f} {unit}"
     n /= 1000
   return ""
+
+
+def whole(value) -> int:
+  """A byte count from Ollama or the cache; 0 for anything else."""
+  return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
 
 def short_tokens(n: int) -> str:
@@ -359,6 +403,13 @@ def as_list(value) -> list:
   return value if isinstance(value, list) else []
 
 
+def remove_note(model: dict, siblings: list[dict]) -> str:
+  """What removing a model frees: nothing while a copy uses its weights."""
+  if siblings:
+    return f"Frees no disk space: {siblings[0]['name']} uses the same weights."
+  return f"Frees {model['size']}." if model["size"] else ""
+
+
 def list_models() -> dict:
   try:
     tags = fetch_json(f"{OLLAMA}/api/tags", LOCAL_TIMEOUT)
@@ -422,6 +473,7 @@ def list_models() -> dict:
     # Array.isArray rejects, which once hid the warning.
     model["warning"] = " ".join(notes)
     model["ready"] = not notes
+    model["removeNote"] = remove_note(model, siblings)
   for model in models:
     del model["blob"]
   models.sort(key=lambda m: (not m["ready"], m["name"]))  # ready-to-code first
@@ -652,15 +704,23 @@ def launch_script(model: str, directory: str) -> str:
   ])
 
 
-def launch(model: str, directory: str) -> dict:
+def not_installed(model: str) -> str:
+  """Why a model can't be used, or "" if it is installed."""
   if not MODEL_NAME.match(model):
-    return {"ok": False, "error": "Not a model name."}
+    return "Not a model name."
   try:
     tags = as_list(fetch_json(f"{OLLAMA}/api/tags", LOCAL_TIMEOUT).get("models"))
   except (urllib.error.URLError, TimeoutError, OSError, ValueError):
-    return {"ok": False, "error": "Ollama isn't answering."}
+    return "Ollama isn't answering."
   if model not in {str(m.get("name")) for m in tags if isinstance(m, dict)}:
-    return {"ok": False, "error": "That model isn't installed."}
+    return "That model isn't installed."
+  return ""
+
+
+def launch(model: str, directory: str) -> dict:
+  problem = not_installed(model)
+  if problem:
+    return {"ok": False, "error": problem}
   folder = resolve_folder(directory)
   if not folder.is_dir():
     return {"ok": False, "error": f"Folder not found: {folder_name(display_path(folder), 200)}"}
@@ -676,6 +736,326 @@ def launch(model: str, directory: str) -> dict:
   return {"ok": True, "error": ""}
 
 
+# ---------- add and remove ----------
+
+def model_from_text(text: str) -> str:
+  """The model meant by a name, an ollama.com link or an `ollama run` command
+  as copied from a model's page; "" if it is none of these."""
+  words = text.split()
+  if words[:1] == ["ollama"] and words[1:2] in (["run"], ["pull"]):
+    words = [word for word in words[2:] if not word.startswith("-")][:1]
+  if len(words) != 1:
+    return ""
+  name = re.sub(r"^https?://", "", words[0])
+  link = re.match(r"^(?:www\.)?ollama\.com/([^?#]*)", name)
+  if link:
+    name = link.group(1).strip("/").removesuffix("/tags").removeprefix("library/")
+  return name if MODEL_NAME.match(name) else ""
+
+
+def parse_catalog(page: str) -> list[dict]:
+  """The library page's models in its own order (most downloaded first), with
+  the ones opencode can't work with last. Left out: embedding and decision
+  models, which can't chat, and models that only run in the cloud."""
+  models = []
+  for name, row in LIBRARY_ROW.findall(page):
+    if not LIBRARY_NAME.match(name):
+      continue
+    badges = [clean_text(badge, 20) for badge in LIBRARY_BADGE.findall(row)]
+    abilities = [badge for badge in badges if badge in ABILITIES]
+    sizes = [badge for badge in badges if badge not in ABILITIES]
+    if "embedding" in abilities or "decision" in abilities or ("cloud" in abilities and not sizes):
+      continue
+    text, age = LIBRARY_TEXT.search(row), LIBRARY_AGE.search(row)
+    shown = [ability for ability in abilities if ability != "cloud"]
+    if "tools" not in shown:
+      shown.insert(0, "no tools")
+    models.append({
+      "name": name,
+      "description": clean_text(text.group(1), MAX_DESCRIPTION) if text else "",
+      "facts": " · ".join([*sizes[:10], ", ".join(shown)]),
+      "age": clean_text(age.group(1), 40) if age else "",
+      "tools": "tools" in abilities,
+    })
+  models.sort(key=lambda model: not model["tools"])
+  return models[:MAX_CATALOG]
+
+
+def catalog() -> dict:
+  cache = read_cache("catalog.json")
+  models = as_list(cache.get("models"))
+  if models and age_sec(cache.get("checkedAt")) < CATALOG_TTL_SEC:
+    return {"ok": True, "error": "", "models": models}
+  try:
+    fresh = parse_catalog(fetch_text(SITE + "library", CATALOG_TIMEOUT, MAX_CATALOG_BYTES))
+  except (OSError, ValueError, http.client.HTTPException):
+    fresh = []
+  if fresh:
+    models = fresh
+    write_cache("catalog.json", {"models": models, "checkedAt": stamp()})
+  if not models:  # otherwise an old list beats none
+    return {"ok": False, "error": "Couldn't get the list of models from ollama.com. You can still type a name.", "models": []}
+  return {"ok": True, "error": "", "models": models}
+
+
+def size_bytes(text: str) -> float:
+  """The size in "5.2GB", or the smaller one in "18GB - 19GB"."""
+  match = re.match(r"([0-9.]{1,8})\s*([KMGT])B\b", text)
+  try:
+    return float(match.group(1)) * 1000 ** ("KMGT".index(match.group(2)) + 1) if match else 0
+  except ValueError:
+    return 0
+
+
+def memory_bytes() -> int:
+  try:
+    return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+  except (OSError, ValueError):
+    return 0
+
+
+def parse_versions(family: str, page: str) -> list[dict]:
+  versions = []
+  for name, text in VERSION_ROW.findall(page):
+    parts = [part.strip() for part in clean_text(text, 200).split("·")]
+    size = size_bytes(parts[0])
+    if not MODEL_NAME.match(name) or not name.startswith(family + ":") or is_cloud({}, name) or not size:
+      continue
+    if name.endswith("-mlx") or "-mlx-" in name:
+      continue  # made for Macs
+    shown = re.sub(r"(\d)([KMGT]B)", r"\1 \2", parts[0]).replace(" - ", " – ")
+    context = next((part for part in parts if part.endswith("context window")), "").removesuffix(" window")
+    versions.append({"name": name, "bytes": size, "facts": " · ".join(filter(None, [shown, context]))})
+  # "latest" is another name for one of the others; keep it only if it's not listed.
+  others = {version["facts"] for version in versions if not version["name"].endswith(":latest")}
+  return [v for v in versions if not v["name"].endswith(":latest") or v["facts"] not in others][:MAX_MODELS]
+
+
+def versions(family: str) -> dict:
+  if not LIBRARY_NAME.match(family):
+    return {"ok": False, "error": "Not a model name.", "versions": []}
+  entries = read_cache("versions.json").get("entries")
+  entries = {name: entry for name, entry in entries.items()
+             if isinstance(entry, dict) and age_sec(entry.get("checkedAt")) < CATALOG_TTL_SEC} if isinstance(entries, dict) else {}
+  if family in entries:
+    found = as_list(entries[family].get("versions"))
+  else:
+    try:
+      found = parse_versions(family, fetch_text(library_url(family), CATALOG_TIMEOUT))
+    except (OSError, ValueError, http.client.HTTPException):
+      return {"ok": False, "error": f"Couldn't get the versions of {family} from ollama.com.", "versions": []}
+    if found:
+      entries[family] = {"versions": found, "checkedAt": stamp()}
+      write_cache("versions.json", {"entries": entries})
+  if not found:
+    return {"ok": False, "error": f"ollama.com lists no versions of {family} to download.", "versions": []}
+  try:
+    installed = {str(tag.get("name")) for tag in as_list(fetch_json(f"{OLLAMA}/api/tags", LOCAL_TIMEOUT).get("models")) if isinstance(tag, dict)}
+  except (OSError, ValueError):
+    installed = set()
+  memory = memory_bytes()
+  return {"ok": True, "error": "", "versions": [{
+    "name": version["name"],
+    "facts": version["facts"],
+    "installed": version["name"] in installed,
+    "warning": f"Bigger than this computer's memory ({human_bytes(memory)})." if 0 < memory < version["bytes"] else "",
+  } for version in found]}
+
+
+def ollama_error(error: urllib.error.HTTPError) -> str:
+  try:
+    with error:
+      return str(json.loads(read_limited(error)).get("error") or "")
+  except (OSError, ValueError, AttributeError):
+    return ""
+
+
+def pull_lock(wait: float = 0.0):
+  """The lock a download holds for as long as it runs; None if one is."""
+  CACHE_DIR.mkdir(parents=True, exist_ok=True)
+  handle = open(CACHE_DIR / ".pull.lock", "a")
+  deadline = time.monotonic() + wait
+  while True:
+    try:
+      fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+      return handle
+    except BlockingIOError:
+      if time.monotonic() >= deadline:
+        handle.close()
+        return None
+      time.sleep(0.05)
+
+
+def pull_view(state: dict) -> dict:
+  """The download as the panel shows it."""
+  model = str(state.get("model") or "")
+  if state.get("state") not in ("running", "failed", "done") or not MODEL_NAME.match(model):
+    return {"state": "none", "model": "", "label": "", "percent": 0}
+  completed, total = whole(state.get("completed")), whole(state.get("total"))
+  percent = min(100, completed * 100 // total) if total else 0
+  label = clean_text(state.get("error"), 240)
+  if state["state"] == "running":
+    label = "Starting…"
+    if state.get("waiting"):
+      label = "No connection. Trying again shortly" + (f" · {percent}% saved" if percent else "")
+    elif total:
+      label = f"{human_bytes(completed)} of {human_bytes(total)} · {percent}%" if completed < total else "Checking the download…"
+  return {"state": state["state"], "model": model, "label": label, "percent": percent}
+
+
+def pull_status() -> dict:
+  lock = pull_lock()
+  state = read_cache("pull.json")
+  if lock:
+    # Read under the lock, so a download starting or ending right now can't
+    # look like one that died.
+    if state.get("state") == "running":
+      state = {**state, "state": "failed", "error": "The download stopped. Trying again picks up where it left off."}
+    lock.close()
+  return {"ok": True, "error": "", "pull": pull_view(state)}
+
+
+def pull(text: str) -> dict:
+  model = model_from_text(text)
+  if not model:
+    return {"ok": False, "error": "Not a model name. Try one like qwen3:8b, or paste its ollama.com link."}
+  if is_cloud({}, model):
+    return {"ok": False, "error": "That's a cloud model. This list is for models that run on this computer."}
+  lock = pull_lock(wait=0.5)  # outlasts a status check
+  if not lock:
+    current = clean_text(read_cache("pull.json").get("model"), 200)
+    return {"ok": False, "error": f"Already downloading {current or 'a model'}. One at a time."}
+  with lock:
+    state = {"model": model, "state": "running"}
+    write_cache("pull.json", state)
+    try:
+      # The worker inherits the lock, which is released when it ends, however
+      # it ends. Its own session keeps it going when the shell restarts.
+      subprocess.Popen([sys.executable, "-I", "-B", os.path.abspath(__file__), "pull-worker", model],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       start_new_session=True, pass_fds=(lock.fileno(),))
+    except OSError as error:
+      write_cache("pull.json", {})
+      return {"ok": False, "error": f"Couldn't start the download: {error.strerror or error}"}
+  return {"ok": True, "error": "", "pull": pull_view(state)}
+
+
+def pull_events(model: str):
+  request = urllib.request.Request(f"{OLLAMA}/api/pull", data=json.dumps({"model": model}).encode(),
+                                   headers={"User-Agent": USER_AGENT, "Content-Type": "application/json"})
+  with urllib.request.urlopen(request, timeout=PULL_SILENCE_SEC) as response:
+    while line := response.readline(65536):
+      event = json.loads(line)
+      if isinstance(event, dict):
+        yield event
+
+
+def pull_failure(model: str, message: str) -> str:
+  if "file does not exist" in message or "not found" in message:
+    return f"There is no model called {model}. Check the name and tag on ollama.com."
+  return clean_text(message, 2000) or "Ollama couldn't download it."
+
+
+def download(model: str) -> str:
+  """Pull a model, waiting out a lost connection. Returns what went wrong, or ""."""
+  state = {"model": model, "state": "running", "pid": os.getpid()}
+  write_cache("pull.json", state)
+  layers: dict[str, tuple[int, int]] = {}
+  best = tries = 0
+  while True:
+    error = download_once(model, state, layers)
+    if not CONNECTION_TROUBLE.search(error):
+      return error
+    completed = sum(c for c, _ in layers.values())
+    tries = 1 if completed > best else tries + 1
+    best = max(best, completed)
+    if tries > PULL_RETRIES:
+      return "The connection was lost. Trying again picks up where it left off."
+    write_cache("pull.json", {**state, "waiting": True, "completed": completed, "total": sum(t for _, t in layers.values())})
+    time.sleep(PULL_RETRY_SEC)
+
+
+def download_once(model: str, state: dict, layers: dict[str, tuple[int, int]]) -> str:
+  """One pull request, recording progress in `layers` and the cache. Returns
+  what went wrong, or ""."""
+  saved = time.monotonic()
+  try:
+    for event in pull_events(model):
+      if event.get("error"):
+        return pull_failure(model, str(event["error"]))
+      if event.get("status") == "success":
+        return ""
+      if event.get("digest") and event.get("total"):
+        layers[str(event["digest"])] = (whole(event.get("completed")), whole(event.get("total")))
+      if time.monotonic() - saved >= PULL_SAVE_SEC:
+        saved = time.monotonic()
+        write_cache("pull.json", {**state, "completed": sum(c for c, _ in layers.values()),
+                                  "total": sum(t for _, t in layers.values())})
+  except urllib.error.HTTPError as error:
+    return pull_failure(model, ollama_error(error))
+  except urllib.error.URLError:
+    return "Ollama isn't answering at 127.0.0.1:11434."
+  except (OSError, ValueError, http.client.HTTPException):
+    pass
+  return "The download was cut off. Trying again picks up where it left off."
+
+
+def pull_worker(model: str) -> dict:
+  """Runs detached, holding the lock inherited from `pull`. When it is told to
+  stop, its connection closes and Ollama stops downloading."""
+  signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(1))
+  try:
+    error = download(model)
+  except Exception as problem:
+    error = f"Helper error: {type(problem).__name__}"
+  write_cache("pull.json", {"model": model, "state": "failed" if error else "done", "error": error})
+  # A large model takes long enough that the panel is closed by now.
+  title = f"{model} didn't download" if error else f"{model} is ready"
+  try:
+    subprocess.run(["omarchy-notification-send", "--app-name", "Ollama Launcher", title,
+                    "Open the Ollama Launcher panel to see why." if error else "It's in the Ollama Launcher list."],
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+  except (OSError, subprocess.TimeoutExpired):
+    pass
+  return {"ok": not error, "error": error}
+
+
+def pull_cancel() -> dict:
+  """Stop the download if there is one, and forget its state either way."""
+  told = None
+  deadline = time.monotonic() + 5
+  while not (lock := pull_lock(wait=0.5)):  # outlasts a status check
+    pid = read_cache("pull.json").get("pid")
+    # The lock is held, so the worker that wrote this pid is still alive.
+    if isinstance(pid, int) and pid > 1 and pid != told:
+      told = pid
+      try:
+        os.kill(pid, signal.SIGTERM)
+      except OSError:
+        pass
+    if time.monotonic() >= deadline:
+      return {"ok": False, "error": "The download didn't stop. Try again."}
+  with lock:
+    write_cache("pull.json", {})
+  return {"ok": True, "error": "", "pull": pull_view({})}
+
+
+def remove(model: str) -> dict:
+  problem = not_installed(model)
+  if problem:
+    return {"ok": False, "error": problem}
+  request = urllib.request.Request(f"{OLLAMA}/api/delete", data=json.dumps({"model": model}).encode(), method="DELETE",
+                                   headers={"User-Agent": USER_AGENT, "Content-Type": "application/json"})
+  try:
+    with urllib.request.urlopen(request, timeout=REMOVE_TIMEOUT):
+      pass
+  except urllib.error.HTTPError as error:
+    return {"ok": False, "error": f"Couldn't remove {model}: {clean_text(ollama_error(error), 200) or f'HTTP {error.code}'}"}
+  except (urllib.error.URLError, TimeoutError, OSError):
+    return {"ok": False, "error": f"Couldn't remove {model}: Ollama isn't answering."}
+  return {"ok": True, "error": ""}
+
+
 def run(argv: list[str]) -> tuple[dict, int]:
   command = argv[1] if len(argv) > 1 else ""
   if command == "models":
@@ -688,6 +1068,20 @@ def run(argv: list[str]) -> tuple[dict, int]:
     return list_folders(argv[2] if len(argv) > 2 else ""), 0
   if command == "launch" and len(argv) >= 3:
     result = launch(argv[2], argv[3] if len(argv) > 3 else "")
+    return result, 0 if result["ok"] else 2
+  if command == "catalog":
+    return catalog(), 0
+  if command == "versions" and len(argv) == 3:
+    return versions(argv[2]), 0
+  if command == "pull-status":
+    return pull_status(), 0
+  if command in ("pull", "pull-worker", "pull-cancel", "remove"):
+    if command == "pull-cancel":
+      result = pull_cancel()
+    elif len(argv) != 3:
+      return {"ok": False, "error": "Expected one argument."}, 2
+    else:
+      result = {"pull": pull, "pull-worker": pull_worker, "remove": remove}[command](argv[2])
     return result, 0 if result["ok"] else 2
   print(__doc__, file=sys.stderr)
   return {"ok": False, "error": "Unknown command."}, 2
