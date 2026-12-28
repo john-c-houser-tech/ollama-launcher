@@ -632,10 +632,13 @@ Panel {
     PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
-      blocked: root.adding && root.family === ""  // the text field gets the keys
+      // The text field gets the keys while it has the focus. Should it lose
+      // the focus, Esc still leads out.
+      blocked: root.adding && root.family === "" && addField.activeFocus
       // Esc backs out of a question or the folder list before it closes the panel.
       onCloseRequested: {
-        if (root.adding) root.backToCatalog()
+        if (root.adding && root.family === "") root.stopAdding()
+        else if (root.adding) root.backToCatalog()
         else if (root.removing !== "") root.removing = ""
         else if (root.picking) root.picking = false
         else root.close()
@@ -644,7 +647,9 @@ Panel {
       onMoveRequested: function(dx, dy) {
         if (dy === 0) return
         root.removing = ""
-        if (root.adding) {
+        if (root.adding && root.family === "") {
+          root.catalogIndex = Math.max(0, Math.min(root.matches.length - 1, root.catalogIndex + dy))
+        } else if (root.adding) {
           root.versionIndex = Math.max(0, Math.min(root.versions.length - 1, root.versionIndex + dy))
         } else if (root.picking) {
           if (root.folders.length > 0) {
@@ -659,7 +664,8 @@ Panel {
       // the latter. One handler, so Return can't act twice.
       onActivateRequested: {
         if (!root.settled()) return
-        if (root.adding) root.pullSelected()
+        if (root.adding && root.family === "") root.submitAdd()
+        else if (root.adding) root.pullSelected()
         else if (root.removing !== "") root.edit(["remove", root.removing])
         else if (root.picking) root.chooseSelectedFolder()
         else root.launchSelected()

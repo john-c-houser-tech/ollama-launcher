@@ -1,6 +1,7 @@
 """Tests for the ollama-launcher helper. Run: python3 -I -B -m unittest discover -s tests"""
 
 import datetime as dt
+import http.client
 import http.server
 import importlib.machinery
 import importlib.util
@@ -585,6 +586,7 @@ class AddAndRemove(TempCache):
       "  qwen3  ": "qwen3",
       "ollama run qwen3:8b": "qwen3:8b",
       "ollama pull qwen3": "qwen3",
+      "Ollama run qwen3:8b": "qwen3:8b",
       "ollama run --verbose qwen3:8b": "qwen3:8b",
       "ollama run --keepalive=5m qwen3:8b": "qwen3:8b",
       "ollama run qwen3:8b --keepalive 5m": "qwen3:8b",
@@ -596,7 +598,8 @@ class AddAndRemove(TempCache):
       "hf.co/user/Model-GGUF:Q4_K_M": "hf.co/user/Model-GGUF:Q4_K_M",
     }.items():
       self.assertEqual(ol.model_from_text(text), model, text)
-    for text in ("", "qwen3 8b", "ollama run", "ollama run --keepalive 5m qwen3:8b", "-x", "$(id)", "a;b", "https://ollama.com/", "rm -rf /"):
+    for text in ("", "qwen3 8b", "ollama run", "ollama run --keepalive 5m qwen3:8b", "-x", "$(id)", "a;b", "https://ollama.com/", "https://ollama.com/library/",
+                 "https://ollama.com/library/tags", "rm -rf /"):
       self.assertEqual(ol.model_from_text(text), "", text)
 
   def test_bad_and_cloud_names_start_nothing(self):
@@ -621,6 +624,7 @@ class AddAndRemove(TempCache):
     died = ol.pull_status()["pull"]
     self.assertEqual(died["state"], "failed")
     self.assertIn("stopped", died["label"])
+    self.assertNotIn("pid", ol.read_cache("pull.json"))
 
   def test_failed_start_is_reported_and_leaves_no_download(self):
     with mock.patch.object(ol.subprocess, "Popen", side_effect=OSError(11, "Try later")):
@@ -693,6 +697,22 @@ class AddAndRemove(TempCache):
     self.assertEqual(pulls.call_count, 5)  # the first, then the second made progress and got three more
     self.assertIn("connection was lost", result["error"])
 
+  def test_what_counts_as_connection_trouble(self):
+    for text in ("stream error: stream ID 1; INTERNAL_ERROR; received from peer", "http2: client connection lost",
+                 "net/http: HTTP/1.x transport connection broken: x", "write: broken pipe", "net/http: request canceled",
+                 "http2: server sent GOAWAY and closed the connection", "read: connection reset by peer", "unexpected EOF"):
+      self.assertTrue(ol.CONNECTION_TROUBLE.search(text), text)
+    for text in ("", "no space left on device", "requires a newer version of Ollama",
+                 "There is no model called m:1. Check the name and tag on ollama.com.",
+                 "Ollama isn't answering at 127.0.0.1:11434."):
+      self.assertFalse(ol.CONNECTION_TROUBLE.search(text), text)
+
+  def test_garbled_answers_from_ollama_read_as_not_answering(self):
+    for error in (http.client.BadStatusLine("x"), http.client.IncompleteRead(b"")):
+      with self.subTest(error=error), mock.patch.object(ol.urllib.request, "urlopen", side_effect=error):
+        self.assertIn("isn't answering", ol.list_models()["error"])
+        self.assertIn("isn't answering", ol.remove("m:1")["error"])
+
   def test_other_errors_are_not_retried(self):
     with mock.patch.object(ol, "pull_events", return_value=[{"error": "write: no space left on device"}]) as pulls, \
          mock.patch.object(ol.time, "sleep", side_effect=AssertionError("must not wait")):
@@ -724,6 +744,15 @@ class AddAndRemove(TempCache):
     lock = ol.pull_lock()
     self.assertIsNotNone(lock)
     lock.close()
+
+  def test_cancel_never_signals_a_process_that_is_not_the_worker(self):
+    ol.write_cache("pull.json", {"state": "running", "model": "m:1", "pid": os.getpid()})
+    lock = ol.pull_lock()  # a status check in another panel, say
+    self.addCleanup(lock.close)
+    clock = iter(range(0, 1000, 2))
+    with mock.patch.object(ol.os, "kill", side_effect=AssertionError("not the worker")), \
+         mock.patch.object(ol.time, "monotonic", side_effect=lambda: next(clock)):
+      self.assertIn("didn't stop", ol.pull_cancel()["error"])
 
   def test_cancel_clears_an_old_failure(self):
     ol.write_cache("pull.json", {"state": "failed", "model": "m:1", "error": "x", "pid": os.getpid()})

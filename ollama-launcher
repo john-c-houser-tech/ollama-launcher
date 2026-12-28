@@ -97,6 +97,7 @@ PULL_SAVE_SEC = 0.5
 PULL_RETRIES = 20
 PULL_RETRY_SEC = 30
 CONNECTION_TROUBLE = re.compile(r"no such host|max retries|timeout|timed out|deadline exceeded|connection (?:refused|reset)|"
+                                r"connection (?:lost|broken)|broken pipe|stream error|GOAWAY|request canceled|"
                                 r"unreachable|server misbehaving|TLS handshake|\bEOF\b", re.IGNORECASE)
 REMOVE_TIMEOUT = 30
 
@@ -171,10 +172,13 @@ def fetch_json(url: str, timeout: float, body: dict | None = None, key: str = ""
     # The key must never follow a redirect to another host.
     request.add_unredirected_header("Authorization", f"Bearer {key}")
     opener = _no_redirect.open
-  with opener(request, timeout=timeout) as response:
-    if key and not response.geturl().startswith(SITE):
-      raise ValueError("unexpected host")
-    payload = json.loads(read_limited(response))
+  try:
+    with opener(request, timeout=timeout) as response:
+      if key and not response.geturl().startswith(SITE):
+        raise ValueError("unexpected host")
+      payload = json.loads(read_limited(response))
+  except http.client.HTTPException as error:  # a garbled or cut-off answer
+    raise OSError(f"bad answer: {type(error).__name__}") from error
   if not isinstance(payload, dict):
     raise ValueError("unexpected response shape")
   return payload
@@ -182,8 +186,11 @@ def fetch_json(url: str, timeout: float, body: dict | None = None, key: str = ""
 
 def fetch_text(url: str, timeout: float, limit: int = MAX_BYTES) -> str:
   request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "text/html"})
-  with urllib.request.urlopen(request, timeout=timeout) as response:
-    return response.read(limit).decode("utf-8", "replace")
+  try:
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+      return response.read(limit).decode("utf-8", "replace")
+  except http.client.HTTPException as error:
+    raise OSError(f"bad answer: {type(error).__name__}") from error
 
 
 def read_cache(name: str) -> dict:
@@ -745,7 +752,7 @@ def model_from_text(text: str) -> str:
   """The model meant by a name, an ollama.com link or an `ollama run` command
   as copied from a model's page; "" if it is none of these."""
   words = text.split()
-  if words[:1] == ["ollama"] and words[1:2] in (["run"], ["pull"]):
+  if [word.lower() for word in words[:2]] in (["ollama", "run"], ["ollama", "pull"]):
     flag_first = words[2:3] != [] and words[2].startswith("-")
     words = [word for word in words[2:] if not word.startswith("-")]
     # After the name comes a prompt; after a flag it could be the flag's value.
@@ -755,7 +762,10 @@ def model_from_text(text: str) -> str:
   name = re.sub(r"^https?://", "", words[0])
   link = re.match(r"^(?:www\.)?ollama\.com/([^?#]*)", name)
   if link:
-    name = link.group(1).strip("/").removesuffix("/tags").removeprefix("library/")
+    parts = [part for part in link.group(1).split("/") if part]
+    if parts[:1] == ["library"]:
+      parts = parts[1:]
+    name = "/".join(parts[:-1] if parts[-1:] == ["tags"] else parts)
   return name if MODEL_NAME.match(name) else ""
 
 
@@ -794,7 +804,7 @@ def catalog() -> dict:
     return {"ok": True, "error": "", "models": models}
   try:
     fresh = parse_catalog(fetch_text(SITE + "library", CATALOG_TIMEOUT, MAX_CATALOG_BYTES))
-  except (OSError, ValueError, http.client.HTTPException):
+  except (OSError, ValueError):
     fresh = []
   if fresh:
     models = fresh
@@ -848,7 +858,7 @@ def versions(family: str) -> dict:
   else:
     try:
       found = parse_versions(family, fetch_text(library_url(family), CATALOG_TIMEOUT))
-    except (OSError, ValueError, http.client.HTTPException):
+    except (OSError, ValueError):
       return {"ok": False, "error": f"Couldn't get the versions of {family} from ollama.com.", "versions": []}
     if found:
       entries[family] = {"versions": found, "checkedAt": stamp()}
@@ -924,7 +934,11 @@ def pull_status() -> dict:
     # Read under the lock, so a download starting or ending right now can't
     # look like one that died.
     if state.get("state") == "running":
-      state = {**state, "state": "failed", "error": "The download stopped. Trying again picks up where it left off."}
+      # Saved without the dead worker's pid, which may belong to another
+      # process by the time someone cancels.
+      state = {"model": state.get("model"), "state": "failed",
+               "error": "The download stopped. Trying again picks up where it left off."}
+      write_cache("pull.json", state)
     lock.close()
   return {"ok": True, "error": "", "pull": pull_view(state)}
 
@@ -1038,14 +1052,22 @@ def pull_worker(model: str) -> dict:
   return {"ok": not error, "error": error}
 
 
+def is_worker(pid) -> bool:
+  if not isinstance(pid, int) or pid <= 1:
+    return False
+  try:
+    return b"pull-worker" in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+  except OSError:
+    return False
+
+
 def pull_cancel() -> dict:
   """Stop the download if there is one, and forget its state either way."""
   told = None
   deadline = time.monotonic() + 5
   while not (lock := pull_lock(wait=0.5)):  # outlasts a status check
     pid = read_cache("pull.json").get("pid")
-    # The lock is held, so the worker that wrote this pid is still alive.
-    if isinstance(pid, int) and pid > 1 and pid != told:
+    if pid != told and is_worker(pid):
       told = pid
       try:
         os.kill(pid, signal.SIGTERM)
@@ -1069,7 +1091,7 @@ def remove(model: str) -> dict:
       pass
   except urllib.error.HTTPError as error:
     return {"ok": False, "error": f"Couldn't remove {model}: {clean_text(ollama_error(error), 200) or f'HTTP {error.code}'}"}
-  except (urllib.error.URLError, TimeoutError, OSError):
+  except (OSError, http.client.HTTPException):
     return {"ok": False, "error": f"Couldn't remove {model}: Ollama isn't answering."}
   return {"ok": True, "error": ""}
 
